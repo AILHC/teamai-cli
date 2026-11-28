@@ -24,7 +24,7 @@ import {
   WORKBUDDY_AI_ROOT, WORKBUDDY_LIVE_ROOT_LEAVES, WORKBUDDY_TOOL_ID, WORKBUDDY_TOOL_ROOT,
   type HomePaths, type LocalConfig, type Scope, type TeamaiConfig,
 } from './types.js';
-import { absoluteOn, defaultToolHome, homeRoot, movedToolHome, realHost, toolHome, type Host } from './tool-home.js';
+import { absoluteOn, defaultToolHome, homeRoot, movedToolHome, ompConfigRoot, realHost, toolHome, type Host } from './tool-home.js';
 import { openclawTeamHookPluginIn, resolveOpenclawConfigPath, resolveOpenclawWorkspace, type OpenclawWorkspace } from './openclaw-home.js';
 import { hasWorkspaceChildren } from './workspace-children.js';
 
@@ -620,7 +620,10 @@ export function skillToolRoot(tool: string, install: Install, host: Host = realH
   const skills = roots.configured('skills');
 
   if (!skills) return undefined;
-  const root = recordedToolRootDir(tool, install.toolRoots, { home: host.home, path: host.path }) ?? roots.home?.dir;
+  const at = { home: host.home, path: host.path };
+
+  const root = recordedToolRootDir(tool, install.toolRoots, at)
+    ?? (tool === 'omp' ? ompConfigRoot(host, roots.home?.dir) : roots.home?.dir);
 
   if (root) {
     const relative = host.path.relative(root, skills);
@@ -630,7 +633,7 @@ export function skillToolRoot(tool: string, install: Install, host: Host = realH
 
   const configured = roots.paths?.skills;
 
-  return configured ? roots.underHome(toolGateRoot(tool, configured, install.toolRoots, { home: host.home, path: host.path })) : undefined;
+  return configured ? roots.underHome(toolGateRoot(tool, configured, install.toolRoots, at)) : undefined;
 }
 
 /**

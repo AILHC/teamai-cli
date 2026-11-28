@@ -396,15 +396,13 @@ export async function skillsGuardBase(scopeRoot: string, skillsDir: string, user
   };
 
   if (userRoot && under(userRoot)) {
-    const entry = await fs.promises.lstat(userRoot).catch((error: NodeJS.ErrnoException) => {
-      if (errnoCode(error) !== 'ENOENT') throw error;
+    const root = await fs.promises.realpath(userRoot).catch((error: NodeJS.ErrnoException) => {
+      if (errnoCode(error) !== 'ENOENT' && errnoCode(error) !== 'ELOOP') throw error;
 
       return null;
     });
 
-    if (entry) {
-      const root = await fs.promises.realpath(userRoot);
-
+    if (root) {
       const scope = await fs.promises.realpath(scopeRoot).catch((error: NodeJS.ErrnoException) => {
         if (errnoCode(error) !== 'ENOENT') throw error;
 

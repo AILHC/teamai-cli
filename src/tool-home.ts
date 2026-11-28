@@ -177,10 +177,18 @@ export function ompProfile(env: Readonly<Record<string, string | undefined>>): O
   return { variable, name: variable === null ? null : env[variable]?.trim() || null };
 }
 
+/** OMP's config root, optionally recovered from the agent directory the tool-homes record selected. */
+export function ompConfigRoot(host: Host, agentHome?: string): string {
+  if (agentHome === undefined) return host.path.join(host.home, host.env.PI_CONFIG_DIR || '.omp');
+  const profiles = host.path.dirname(host.path.dirname(agentHome));
+
+  return host.path.basename(profiles) === 'profiles' ? host.path.dirname(profiles) : host.path.dirname(agentHome);
+}
+
 function ompAgentDir(host: Host): EnvToolHome | null {
   const p = host.path;
   const { env } = host;
-  const base = p.join(host.home, env.PI_CONFIG_DIR || '.omp');
+  const base = ompConfigRoot(host);
   const { variable: selector, name: profile } = ompProfile(env);
 
   if (selector !== null && profile && profile !== 'default') return { dir: p.join(base, 'profiles', profile, 'agent'), variable: selector, kind: 'own' };
@@ -288,13 +296,9 @@ export async function toolHomesAcrossProfiles(tool: 'hermes' | 'omp' | 'opencode
       homes.push(...moves);
 
       // A moved home is `<root>/agent` or `<root>/profiles/<name>/agent`; its root holds the other profiles.
-      const roots = moves.map((home) => {
-        const profiles = p.dirname(p.dirname(home));
+      const roots = moves.map((home) => ompConfigRoot(host, home));
 
-        return p.basename(profiles) === 'profiles' ? p.dirname(profiles) : p.dirname(home);
-      });
-
-      for (const base of new Set([p.dirname(defaultToolHome(tool, host)), p.join(host.home, host.env.PI_CONFIG_DIR || '.omp'), ...roots])) {
+      for (const base of new Set([p.dirname(defaultToolHome(tool, host)), ompConfigRoot(host), ...roots])) {
         homes.push(p.join(base, 'agent'), ...(await subdirs(p.join(base, 'profiles'))).map((name) => p.join(base, 'profiles', name, 'agent')));
       }
 

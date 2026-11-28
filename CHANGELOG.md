@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## 0.30.0-hc.2（AILHC 定制）
+
+- 验收修复：omp 从实际配置根（含 PI_CONFIG_DIR）检查内部 agent/profile 链接，拒绝再次越界；不可解析的迁移根交回原链接检查，不阻断其他正常宿主的卸载。
+
 ## 0.30.0-hc.1（AILHC 定制）
 
 - 合入官方 v0.30.0；保留迁出 HOME 的用户工具根兼容补丁，普通目录、内部越界检查与用户文件归属不变。agy 使用官方内置支持，未新增插件分发定制。

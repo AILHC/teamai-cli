@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { SkillsHandler } from '../resources/skills.js';
-import { builtinSkillsTarget } from '../builtin-skills.js';
+import { builtinSkillsTarget, skillsGuardBase } from '../builtin-skills.js';
+import { saveToolHomes } from '../tool-home.js';
 import type { LocalConfig, ResourceItem, TeamaiConfig } from '../types.js';
 
 let base: string;
@@ -93,6 +94,47 @@ describe('用户工具根目录迁移', () => {
     await symlink(outside, path.join(external, 'skills'), linkType);
     expect(await new SkillsHandler().deliveryTargets(team, local, item)).toEqual([]);
     expect(await readFile(path.join(outside, 'sentinel'), 'utf8')).toBe('keep');
+  });
+
+  it.each(['agent', 'profiles/work/agent'])('迁移 omp 根内部的 %s 链接不能再次越界', async (leaf) => {
+    local.enabledAgents = ['omp'];
+    if (leaf.startsWith('profiles/')) vi.stubEnv('OMP_PROFILE', 'work');
+    await symlink(external, path.join(home, '.omp'), linkType);
+    const outside = path.join(base, 'outside-agent');
+    await mkdir(outside);
+    await mkdir(path.dirname(path.join(external, leaf)), { recursive: true });
+    await symlink(outside, path.join(external, leaf), linkType);
+    expect(await new SkillsHandler().deliveryTargets(team, local, item)).toEqual([]);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  it.each(['default', 'work'])('沿用 PI_CONFIG_DIR 的 %s profile 迁移根', async (profile) => {
+    local.enabledAgents = ['omp'];
+    vi.stubEnv('PI_CONFIG_DIR', '.omp-alt');
+    vi.stubEnv('OMP_PROFILE', profile);
+    await symlink(external, path.join(home, '.omp-alt'), linkType);
+    const leaf = profile === 'default' ? 'agent' : `profiles/${profile}/agent`;
+    await mkdir(path.join(external, leaf), { recursive: true });
+    await new SkillsHandler().pullItem(item, team, local);
+    expect(await readFile(path.join(external, leaf, 'skills/fixture/SKILL.md'), 'utf8')).toBe(await readFile(path.join(item.sourcePath, 'SKILL.md'), 'utf8'));
+  });
+
+  it.each(['agent', 'profiles/work/agent'])('没有原环境变量时仍沿用记录的 omp %s 迁移根', async (leaf) => {
+    local.enabledAgents = ['omp'];
+    vi.stubEnv('PI_CONFIG_DIR', '');
+    vi.stubEnv('OMP_PROFILE', '');
+    await symlink(external, path.join(home, '.omp-alt'), linkType);
+    await mkdir(path.join(external, leaf), { recursive: true });
+    await saveToolHomes({ omp: path.join(home, '.omp-alt', leaf) });
+    await new SkillsHandler().pullItem(item, team, local);
+    expect(await readFile(path.join(external, leaf, 'skills/fixture/SKILL.md'), 'utf8')).toBe(await readFile(path.join(item.sourcePath, 'SKILL.md'), 'utf8'));
+  });
+
+  it('断开的迁移根交回原链接检查，不让 guard 解析中断其他宿主处理', async () => {
+    const root = path.join(home, '.claude');
+    await symlink(path.join(base, 'offline-drive'), root, linkType);
+    expect(await skillsGuardBase(home, path.join(root, 'skills'), root)).toBe(home);
+    expect((await lstat(root)).isSymbolicLink()).toBe(true);
   });
 
   it('项目级根链接仍不能越出项目', async () => {

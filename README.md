@@ -25,7 +25,7 @@ A teammate initializes once. After that, the latest team agent resources sync au
 
 ### AILHC 稳定版维护入口
 
-本 Fork 的 `my-main` 稳定基线为官方 `v0.30.0`，升级候选版本为 `0.30.0-hc.1`；运维父仓通过 `vendor/teamai-cli` 固定源码提交。只有用户级工具根的真实位置迁出原作用域时，技能操作才从该根检查内部链接；普通布局沿用原作用域。支持软链接和 Windows junction，不需要新增授权文件或逐个登记。迁移根内部越界、项目级越界及用户文件归属保护不变。本次不定制 Claude 或 omp 程序。agy 为官方内置宿主，插件生命周期使用官方 postPull，不增加 agy 定制补丁。
+本 Fork 的升级候选分支 `issue/MYC-478` 基于官方 `v0.30.0`，版本为 `0.30.0-hc.2`；`my-main` 未自动推进，运维父仓通过 `vendor/teamai-cli` 固定源码提交。用户工具根的真实位置迁出原作用域时，技能操作从该根检查内部链接；omp 从实际配置根（含 `PI_CONFIG_DIR`）检查其下的 agent/profile，不以 profile 目录跳过内部越界。断开的迁移根交给原有链接检查处理，不中断其他宿主卸载。普通布局、项目级边界和用户文件归属规则不变。本次不定制 Claude 或 omp 程序。agy 为官方内置宿主，插件生命周期使用官方 postPull，不增加 agy 定制补丁。
 
 维护时在获准的维护工作区获取官方上游并合并选定稳定版，运行 `npm ci`、`npm run typecheck`、`npm run lint`、`npm run build` 及用户工具根回归测试，再用虚拟 HOME 和假仓库验证真实 CLI 的分发、更新、清理、卸载与私有文件保留。先推送 Fork，后更新父仓子模块指针与台账；从固定提交构建安装包，不改安装副本。每次部署记录版本、源码 SHA、包摘要、回退包及逐机器结果；官方等价支持通过回归后删除本补丁。
 
