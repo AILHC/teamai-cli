@@ -4,7 +4,7 @@ import fse from 'fs-extra';
 import { gitTracks, gitUntracked } from '../git-exclude.js';
 import type { DeliveryRecorder } from '../git-exclude-delivered.js';
 import type { AgentModelRecords, CopyOrigin, DeliveryTarget, ResourceItem } from '../types.js';
-import { fileHash, listFilesRecursive, remove } from '../utils/fs.js';
+import { fileHash, isDraft, listFilesRecursive, remove } from '../utils/fs.js';
 import { log } from '../utils/logger.js';
 import { resolveReal } from '../utils/path-safety.js';
 import { historicalVersions, matchesHistory, readBlob, readRenderedBlob } from '../utils/team-history.js';
@@ -716,11 +716,15 @@ export async function judgeRemoval(
   previous: DeliveredHashes | undefined, dest: string, origin?: CopyOrigin, otherRecords: DeliveredHashes = {},
 ): Promise<'remove' | 'edited' | 'notTeamais'> {
   const recorded = previous === undefined ? [] : recordedUnder(previous, dest);
+  const entry = await fse.lstat(dest).catch(() => null);
 
   // A link the member put there is theirs: teamai never writes one.
-  if (await isLink(dest)) return recorded.length > 0 || recordedUnder(otherRecords, dest).length > 0 ? 'edited' : 'notTeamais';
+  if (entry?.isSymbolicLink()) return recorded.length > 0 || recordedUnder(otherRecords, dest).length > 0 ? 'edited' : 'notTeamais';
 
   if (recorded.length > 0) {
+    // A file replacing a delivered directory makes all recorded children look absent.
+    if (entry && !entry.isDirectory() && recorded.some((file) => file !== dest)) return 'edited';
+
     // A link the member put inside a recorded skill changes it: removing the directory would take the link.
     if (await holdsNonRegular(dest)) return 'edited';
     const files = await withDisk(previous ?? {}, recorded.map((file) => [file, null]));
@@ -777,7 +781,7 @@ export async function recordDelivered(hashes: DeliveredHashes, dest: string, ski
   const files = skillSource === undefined
     ? [dest]
     : (await listFilesRecursive(skillSource))
-      .filter((file) => path.basename(file) !== CONTRIBUTORS_FILE)
+      .filter((file) => path.basename(file) !== CONTRIBUTORS_FILE && !isDraft(file))
       .map((file) => path.join(dest, file));
 
   for (const file of files) {
@@ -820,6 +824,7 @@ export function forgetDelivered(hashes: DeliveredHashes, dest: string): void {
  * there is no record to update.
  */
 export async function removeDelivered(ledger: DeliveryLedger | undefined, dest: string): Promise<void> {
+  // oxlint-disable-next-line teamai/remove-delivered -- the one deletion the rule points to; the record follows below
   await remove(dest);
 
   if (ledger) forgetDelivered(ledger.hashes, dest);

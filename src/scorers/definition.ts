@@ -4,9 +4,10 @@
  */
 import path from 'node:path';
 import { z } from 'zod';
-import { CheckRunSchema } from '../workflow/check.js';
+import { CheckRunSchema } from './check.js';
 import { modelValueProblem } from '../models/aliases.js';
 import { splitFrontmatter } from '../utils/frontmatter.js';
+import type { DefaultScorerCode } from '../default-scorers.js';
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -24,7 +25,28 @@ const LabelSchema = z.object({
   description: text('must be a non-empty string'),
 }).strict();
 
+const TOOL_FORMAT = 'must be a tool name: letters, digits, ".", "_" and "-", starting with a letter or digit';
+
 const LABEL_COUNT = 'must list 2 to 20 labels: at least one that passes and one that fails';
+
+/** What may decide a delivered pass before its judge, in the order the decisions apply. */
+export const STAGES = ['check', 'ci', 'protected'] as const;
+
+export type Stage = (typeof STAGES)[number];
+
+const StagesSchema = z.array(z.string(), { error: 'must list some of check, ci and protected' }).transform((listed, ctx): Stage[] => {
+  const stages: Stage[] = [];
+
+  for (const value of listed) {
+    const stage = STAGES.find((known) => known === value);
+
+    if (stage === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: `lists "${value}"; a scorer takes some of check, ci and protected` });
+    else if (stages.includes(stage)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: `lists "${value}" twice` });
+    else stages.push(stage);
+  }
+
+  return stages;
+});
 
 const FrontmatterSchema = z.object({
   labels: z.array(LabelSchema, { error: LABEL_COUNT }).min(2, LABEL_COUNT).max(20, LABEL_COUNT),
@@ -36,10 +58,14 @@ const FrontmatterSchema = z.object({
     if (problem !== undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
   }).optional(),
   isolation: z.enum(['verified', 'best-effort'], { error: 'must be verified or best-effort' }).optional(),
+  /** The judge tool this scorer prefers, when the driver that leases its judge offers it. Any name of a tool's format. */
+  tool: z.string({ error: TOOL_FORMAT }).regex(TOKEN, TOOL_FORMAT).optional(),
   /** `true`: this scorer judges a member's finished agent sessions too, in the background where the member turns that on. */
   sessions: z.boolean({ error: 'must be true or false' }).optional(),
   /** Runs on what a `deliver: pr` step delivered before the judge (#1247), as a benchmark task's check runs (#1180). */
   check: CheckRunSchema.optional(),
+  /** The stages that may decide this scorer before its judge; absent, all three. `check` applies only with a `check`. */
+  stages: StagesSchema.optional(),
 }).strict().superRefine((scorer, ctx) => {
   const seen = new Set<string>();
   scorer.labels.forEach((label, index) => {
@@ -68,6 +94,8 @@ export interface ScorerDiagnostic {
   /** The team-repo-relative path, such as `scorers/review-quality.md`. */
   file: string;
   message: string;
+  /** Why pull refuses a team file that replaces one of teamai's default scorers. */
+  code?: DefaultScorerCode;
 }
 
 export type ParsedScorer = { ok: true; definition: ScorerDefinition } | { ok: false; diagnostics: ScorerDiagnostic[] };

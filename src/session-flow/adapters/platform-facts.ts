@@ -28,7 +28,7 @@ export interface SessionPlatformFacts {
   nativeTools: ReadonlySet<string>;
   legacyIdWithoutWorkspace: boolean;
   sqliteRegistrationOnWindows: boolean;
-  idFormat: 'uuid' | 'opencode';
+  idFormat: 'uuid' | 'opencode' | 'hermes';
   /** The tool resumes only from a store TeamAI cannot write, so its sessions are read and never written. */
   readOnly?: true;
 }
@@ -174,7 +174,7 @@ export const SESSION_PLATFORM_FACTS = {
   'cursor': {
     // The Cursor CLI's transcripts move with CURSOR_DATA_DIR, recorded under its own root (RELOCATABLE_TOOLS).
     store: { in: 'tool-home', home: 'cursor', dir: 'projects', root: 'cursor-data' },
-    resume: (id) => `cursor --resume ${id}`,
+    resume: (id) => `cursor-agent --resume ${id}`,
     thinking: false, images: false,
     nativeTools: new Set([
       'read_file', 'write_file', 'edit_file', 'bash', 'grep', 'glob', 'delete_file',
@@ -236,6 +236,32 @@ export const SESSION_PLATFORM_FACTS = {
     nativeTools: new Set([
       'bash', 'read_file', 'write_file', 'edit_file', 'search', 'web_search',
       'read_memory', 'add_memory', 'edit_memory', 'todo_write', 'task',
+    ]),
+    legacyIdWithoutWorkspace: false,
+    sqliteRegistrationOnWindows: false,
+    idFormat: 'uuid',
+    readOnly: true,
+  },
+  hermes: {
+    // Hermes Agent stores every profile's sessions in <Hermes home>/state.db; source identifies the surface.
+    store: { in: 'tool-home', home: 'hermes', dir: '.' },
+    resume: (id) => `hermes -c ${id}`,
+    thinking: true, images: false,
+    nativeTools: new Set([
+      'terminal', 'read_file', 'write_file', 'patch', 'search_files', 'delegate_task',
+    ]),
+    legacyIdWithoutWorkspace: false,
+    sqliteRegistrationOnWindows: false,
+    idFormat: 'hermes',
+    readOnly: true,
+  },
+  copilot: {
+    // Copilot CLI stores one append-only events.jsonl under <Copilot home>/session-state/<id>/.
+    store: { in: 'tool-home', home: 'copilot', dir: 'session-state' },
+    resume: (id) => `copilot --resume ${id}`,
+    thinking: false, images: false,
+    nativeTools: new Set([
+      'powershell', 'bash', 'view', 'edit', 'grep', 'glob', 'web_fetch', 'task',
     ]),
     legacyIdWithoutWorkspace: false,
     sqliteRegistrationOnWindows: false,

@@ -10,22 +10,19 @@ import { commandSignalPolicy, exitLike, stepEnvironment, terminalReachesCommand,
 import { knownSecrets, resolveWorkflowEnv, type WorkflowEnv } from '../../../env-resolution.js';
 import { resolveRunMode, workflowLaunch, type RunMode } from '../../../launch-context.js';
 import type { LocalConfig, TeamaiConfig } from '../../../types.js';
-import { readFileSafe, writeFileAtomic, writeJsonAtomic } from '../../../utils/fs.js';
-import { log } from '../../../utils/logger.js';
-import { redact, redactJson } from '../../../utils/redact.js';
+import { log, PROGRESS_STREAMS_ENV, streamOfLine, withoutStreamMarks } from '../../../utils/logger.js';
+import { redact } from '../../../utils/redact.js';
 import { AgentSession } from '../../../session-flow/agent-session.js';
 import { openSessionArchive, type SessionArchive } from '../../../session-flow/archive.js';
 import { deliveredTeamSkills, usedSkills } from '../../../skill-use.js';
 import { attemptEnv } from '../../attempt-marker.js';
-import { leaseNext, type ReportInput } from '../../engine.js';
-import { reconcileTakenCopies } from '../../handoff.js';
+import { leaseNext, type PersonHandoff, type ReportInput } from '../../engine.js';
+import { offeredToPerson, offerToPerson, reconcileTakenCopies } from '../../handoff.js';
 import { LeaseWireSchema, type LeaseWire } from '../../lease-wire.js';
 import { setsLimit, type DriverCan, type Missing } from '../../requirements.js';
 import { callerProvenance, respondProvenance, respondToHitl, type ResponseInput } from '../../run-controls.js';
 import { isRecord } from '../../expression.js';
-import { MAX_TIMER_DELAY } from '../../shell-command.js';
-import { judgeRunEntries } from '../../scoring.js';
-import { budgeted, runDeadline } from '../../limits.js';
+import { budgeted } from '../../limits.js';
 import { resolveCliPath } from '../../../utils/cli-path.js';
 import {
   createLocalToolAdapter,
@@ -34,18 +31,23 @@ import {
   type LocalToolRun,
 } from './local-tool-adapter.js';
 import { attemptDir, AttemptIdSchema, attemptResultPath, attemptsDir, readRun, RunIdSchema, updateRun, withRunLock, type RunId, type RunLock } from '../../store.js';
-import { abandonPlace, cloneDelivery, cloneHead, placeLeaseOf, placeOf, placeRoot, preparedClone, preparePlace, cloneRoleProblem, roleNotDeliveredFailure, runPlaceSetup, sweepClones, worktreeRoleProblem, type StepEnd } from '../../place/place.js';
-import { commandEnd, managedReport, unreadablePlace } from '../../protocol.js';
-import { memberTools, type MemberTool } from '../../../tool-launch/call.js';
+import { abandonPlace, cloneDelivery, cloneHead, placeLeaseOf, placeOf, placeRoot, preparedClone, preparePlace, cloneRoleProblem, refuseDirtyAdoptedCommand, roleNotDeliveredFailure, runPlaceSetup, sweepClones, worktreeRoleProblem, type StepEnd } from '../../place/place.js';
+import { commandEnd, managedReport, StartedRunSchema, unreadablePlace, type StartedRun } from '../../protocol.js';
+import { memberTools, type MemberTool } from '../../../tool-launch/member-tools.js';
 import { startGroupedCommand, stopRecordedGroup, type CommandExit, type GroupedCommand } from '../../../tool-launch/process-stop.js';
 import { executableOf, isLaunchTool, LAUNCH_ORDER, LAUNCH_TOOLS, launchAdapterIdOf, type LaunchTool } from '../../../tool-launch/tools.js';
+import { confinedOffers, type ConfinedOffer } from '../../../tool-launch/confined.js';
+import { AttemptResult } from '../../attempt-result.js';
+import { runConfinedStep } from '../../confined-step.js';
+import { runAnswerStep } from './answer-step.js';
 import { chooseStepModel, loadDeployedAgent, type StepModel } from '../../step-model.js';
 import type { DriveOptions, DriverIdentity, RunState, StepHitl, WorkflowEnvelope, WorkflowFailure, WorkflowStep } from '../../types.js';
 import { isWorkflowError, stepWorkflow, WORKSPACE_MODES } from '../../types.js';
-import { contractClone, type SessionRef } from '../../workspace.js';
-import { headCommit } from '../../worktree.js';
+import { confinedOf, contractClone, type SessionRef } from '../../workspace.js';
+import { git, headCommit } from '../../worktree.js';
 
-const STOP_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGHUP'];
+/** The signals that stop teamai, which the driver passes on to what it runs before it exits. */
+export const STOP_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGHUP'];
 
 /** How long the driver waits for a command or prompt before asking the run again; half that while a question is open. */
 let pollMs = 2000;
@@ -117,13 +119,26 @@ const HitlRequestSchema = z.object({
 /** What the engine's `next` says the driver waits for. */
 /** What a step held for strict isolation misses, as `wait.held` names it. */
 const ISOLATION = 'isolation' satisfies Missing;
+const HITL = 'hitl' satisfies Missing;
 
 const WaitReplySchema = z.object({
   delivering: z.array(z.unknown()).optional().catch(undefined),
-  judging: z.number().optional().catch(undefined),
   reason: z.string().optional().catch(undefined),
-  held: z.array(z.object({ missing: z.array(z.string()) })).optional().catch(undefined),
+  held: z.array(z.object({ step: z.string(), reason: z.string(), missing: z.array(z.string()) })).optional().catch(undefined),
 }).catch({});
+
+/** What the driver says once it handed run `runId` to a person at `steps`, and the command that person runs. */
+function handedToPerson(runId: string, steps: readonly string[]): WorkflowEnvelope {
+  const resume = `teamai workflow resume ${runId} --claim`;
+  log.info(offeredToPerson(runId, steps, resume));
+
+  return { data: { handoff: { run: runId, steps: [...steps], resume } } };
+}
+
+/** Whether every step `next` held from this driver waits for a confined tool here that reaches its level or resolves its model. */
+function heldForConfined(held: ReadonlyArray<{ missing: readonly string[] }> | undefined): held is ReadonlyArray<{ reason: string; missing: string[] }> {
+  return held !== undefined && held.length > 0 && held.every(({ missing }) => missing.includes('confined') || missing.includes('model'));
+}
 
 async function askHitl(hitl: LocalHitl, signal: AbortSignal): Promise<string> {
   process.stderr.write(`Step "${hitl.step}": ${hitl.message}\nOptions: ${hitl.options.join(', ')}\n${hitl.respond}\n`);
@@ -150,6 +165,15 @@ export interface LocalDriverOptions {
   /** The team's `toolPaths`, as teamai.yaml states them. */
   toolPaths?: TeamaiConfig['toolPaths'];
   adapter?: LocalToolAdapter;
+  /** Where the tools a step confined to a directory runs on are looked up: PATH unless given. */
+  resolveTool?: (executable: string) => string | null;
+  /** Called with the runs each report the engine took answers its settled passes started, which the caller drives. */
+  started?: (runs: readonly StartedRun[]) => void;
+  /**
+   * Shown each line a command step writes to stderr as it writes it, masked, with the stream the command meant it for:
+   * what a shortcut of the run shows live.
+   */
+  progress?: (line: string, stream: 'stdout' | 'stderr') => void;
 }
 
 /** A lease as this driver runs it: what the engine sent, and what staging it adds. A step staged after `expiresAt` does not start. */
@@ -162,33 +186,6 @@ interface Lease extends LeaseWire {
   cwd?: string;
 }
 
-/**
- * Masks the secret values an attempt's result file holds, so the copy it keeps on disk carries none. A file that is
- * not JSON, such as one a tool stopped writing halfway, is masked as text.
- */
-async function maskResultFile(file: string, secrets: Record<string, string>): Promise<void> {
-  const text = await readFileSafe(file);
-
-  if (text === null) return;
-  let kept: unknown;
-
-  try {
-    kept = JSON.parse(text);
-  } catch {
-    // Text a tool wrote as JSON holds a secret with a quote or a backslash in its escaped form.
-    const escaped = Object.fromEntries(Object.entries(secrets).map(([label, value]) => [label, JSON.stringify(value).slice(1, -1)]));
-    const masked = redact(redact(text, { envSecrets: escaped, patterns: false }), { envSecrets: secrets, patterns: false });
-
-    if (masked !== text) await writeFileAtomic(file, masked);
-
-    return;
-  }
-
-  const masked = redactJson(kept, secrets);
-
-  if (JSON.stringify(masked) !== JSON.stringify(kept)) await writeJsonAtomic(file, masked);
-}
-
 /** Masks the result file of every attempt of the run, so one that ended without a report, on a signal too, keeps no secret. */
 async function maskAttemptFiles(config: LocalConfig, run: RunId, secrets: Record<string, string>): Promise<void> {
   const listed = await fs.readdir(attemptsDir(config, run)).catch(() => []);
@@ -199,7 +196,7 @@ async function maskAttemptFiles(config: LocalConfig, run: RunId, secrets: Record
     return attempt.success ? [attempt.data] : [];
   });
 
-  await Promise.all(attempts.map((attempt) => maskResultFile(attemptResultPath(config, run, attempt), secrets)));
+  await Promise.all(attempts.map((attempt) => AttemptResult.mask(attemptResultPath(config, run, attempt), secrets)));
 }
 
 function supportedTool(value: string): value is LaunchTool {
@@ -387,13 +384,36 @@ async function resumeSession(archive: SessionArchive, lease: Lease, tool: Launch
   return undefined;
 }
 
-async function commandReport(config: LocalConfig, lock: RunLock, driver: DriverIdentity, lease: Lease, result: CommandExit): Promise<ReportBody> {
+async function commandReport(config: LocalConfig, lock: RunLock, driver: DriverIdentity, lease: Lease, exited: CommandExit, secrets: Record<string, string>): Promise<ReportBody> {
+  const result = { ...exited, stderr: withoutStreamMarks(exited.stderr) };
   const end = commandEnd(result);
-  const resultFile = attemptResultPath(config, lock.run, lease.attempt);
-  await fs.mkdir(path.dirname(resultFile), { recursive: true });
-  await writeJsonAtomic(resultFile, end.outputs !== undefined ? { output: end.outputs } : {});
+  await AttemptResult.write(attemptResultPath(config, lock.run, lease.attempt), end.outputs !== undefined ? { output: end.outputs } : {}, secrets);
+  // What a command says as it runs goes to its stderr, so its stdout stays the step's outputs.
+  const progress = result.stderr.split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => masked(line, secrets));
+  const body: ReportBody = { attempt: lease.attempt, revision: lease.revision, driver, ...end };
 
-  return { attempt: lease.attempt, revision: lease.revision, driver, ...end };
+  if (progress.length > 0) body.progress = progress;
+
+  return body;
+}
+
+function masked(line: string, secrets: Record<string, string>): string {
+  return redact(line, { envSecrets: secrets, patterns: false });
+}
+
+/** Writes that call `show` with each whole line of the chunks given, and with what is left once `end` is called. */
+function lineSplitter(show: (line: string) => void) {
+  let rest = '';
+  const each = (line: string): void => { if (line.trim() !== '') show(line); };
+
+  return {
+    write: (chunk: string): void => {
+      const lines = `${rest}${chunk}`.split(/\r?\n/);
+      rest = lines.pop() ?? '';
+      lines.forEach(each);
+    },
+    end: (): void => { each(rest); rest = ''; },
+  };
 }
 
 /**
@@ -424,6 +444,7 @@ async function promptReport(
   signal: AbortSignal,
   mode: RunMode,
   staged: LaunchChoice | undefined,
+  secrets: Record<string, string>,
 ): Promise<ReportBody> {
   const giveUp = async (failure: WorkflowFailure, tool?: string): Promise<ReportBody> => {
     const unrestored = await abandonPlace({ config, lock, attempt: lease.attempt });
@@ -544,8 +565,9 @@ async function promptReport(
     prompt: lease.prompt!,
     cwd,
     resultPath: resultFile,
+    secrets,
     // The lease `env` is set over the step's environment, as a command's is.
-    env: { ...lease.processEnv ?? process.env, ...lease.env, ...attemptEnv(lock.run, lease.attempt, mode) },
+    env: { ...lease.processEnv ?? process.env, ...lease.env, ...attemptEnv(config, lock.run, lease.attempt, mode) },
   };
 
   if (lease.output) input.output = lease.output;
@@ -631,8 +653,9 @@ async function promptReport(
 }
 
 /**
- * Run leased commands, up to `workflows.max_parallel` at once. Each lease and
- * report goes through the same engine operations an external driver calls.
+ * Run leased commands, up to `workflows.max_parallel` at once, or with none set one at a time but for the items of a
+ * `for_each` that declares `max_parallel`. Each lease and report goes through the same engine operations an external
+ * driver calls.
  */
 export async function runLocalDriver(
   config: LocalConfig,
@@ -681,8 +704,8 @@ function rememberSecrets(seen: Record<string, string>, secrets: Record<string, s
  * prompt's turn at the limits its lease carries. It runs an unattended prompt in its tool's unattended mode, and fails
  * one whose tool has none.
  */
-function localCan({ strict, hitl, tools }: { strict: StrictCan; hitl: boolean; tools: string[] }): Required<DriverCan> {
-  return { hitl, workspace: [...WORKSPACE_MODES], ...strict, tokens: true, max_turns: true, setup: true, tools, end_turn: true, unattended: true, role: true };
+function localCan({ strict, hitl, tools, confined }: { strict: StrictCan; hitl: boolean; tools: string[]; confined: ConfinedOffer[] }): Required<DriverCan> {
+  return { hitl, workspace: [...WORKSPACE_MODES], ...strict, tokens: true, max_turns: true, setup: true, tools, end_turn: true, unattended: true, role: true, confined };
 }
 
 type StrictCan = Required<Pick<DriverCan, 'network' | 'isolation' | 'env'>>;
@@ -717,15 +740,40 @@ function namedTools(run: Pick<RunState, 'definition' | 'workflows'>): Set<string
   return [run.definition, ...Object.values(run.workflows ?? {})].every((definition) => known(definition.steps)) ? named : undefined;
 }
 
-function isSandbox(config: LocalConfig, options: Pick<LocalDriverOptions, 'sandbox'>): boolean {
-  return options.sandbox === true || config.workflows?.sandbox === true;
+/**
+ * Whether a step of `run` may be confined to a directory: one is, or a `from` step may bring a workflow with one. Probing
+ * the confined tools runs each, so the driver probes them only then.
+ */
+function mayConfine(run: Pick<RunState, 'definition' | 'workflows'>): boolean {
+  const confines = (steps: readonly WorkflowStep[]): boolean => steps.some((step) => {
+    const child = stepWorkflow(step);
+
+    return confinedOf(step) !== undefined || child?.kind === 'from' || (child?.kind === 'inline' && confines(child.workflow.steps));
+  });
+
+  return [run.definition, ...Object.values(run.workflows ?? {})].some((definition) => confines(definition.steps));
 }
 
-/** A signal that aborts at `expiresAt`. A deadline further away than a timer can wait never aborts it. */
-function deadlineSignal(expiresAt: string | undefined): AbortSignal {
-  const remaining = expiresAt === undefined ? undefined : Math.max(0, Date.parse(expiresAt) - Date.now());
+/**
+ * Whether two items of `run` may run at once with no `workflows.max_parallel`: a `for_each` it has now declares
+ * `max_parallel` above 1, or a template of it. A workflow a `from` step admits later is read when the run is driven
+ * again, so such a run keeps the terminal, one step at a time, until then.
+ */
+function mayRunItemsBeside(run: Pick<RunState, 'definition' | 'workflows' | 'admitted'>): boolean {
+  const beside = (steps: readonly WorkflowStep[]): boolean => steps.some((step) => {
+    const max = step.forEach?.maxParallel;
+    const child = stepWorkflow(step);
 
-  return remaining === undefined || remaining > MAX_TIMER_DELAY ? new AbortController().signal : AbortSignal.timeout(remaining);
+    return (max !== undefined && (max instanceof Object || max > 1)) || (child?.kind === 'inline' && beside(child.workflow.steps));
+  });
+
+  const definitions = [run.definition, ...Object.values(run.workflows ?? {}), ...Object.values(run.admitted ?? {}).map(({ definition }) => definition)];
+
+  return definitions.some((definition) => beside(definition.steps));
+}
+
+function isSandbox(config: LocalConfig, options: Pick<LocalDriverOptions, 'sandbox'>): boolean {
+  return options.sandbox === true || config.workflows?.sandbox === true;
 }
 
 /**
@@ -843,16 +891,22 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
   // rather than waits.
   const named = isStarted ? namedTools(started) : undefined;
   const tools = LAUNCH_TOOLS.filter((tool) => (named === undefined || named.has(tool)) && onPath(tool));
-  const can = localCan({ strict: localStrictCan(config, options), hitl: canHitl, tools });
+  const lookup = options.resolveTool ? { resolveTool: options.resolveTool } : {};
+  const confined = isStarted && mayConfine(started) ? await confinedOffers(lookup) : [];
+  const can = localCan({ strict: localStrictCan(config, options), hitl: canHitl, tools, confined });
   const driver = driverIdentity('local', cwd);
   // A driver killed before cleanup, of this run or any other, left clones behind.
   await sweepClones(config);
   const adapter = options.adapter ?? createLocalToolAdapter();
   const archive = openSessionArchive(config);
-  const maxParallel = config.workflows?.max_parallel ?? 1;
+  // With no workflows.max_parallel the driver runs one step at a time, except the items of a for_each that declares
+  // max_parallel, which `next` leases beside each other (`isOneAtATime`); a run that may have them runs in parallel.
+  const isOneAtATime = config.workflows?.max_parallel === undefined;
+  const maxParallel = config.workflows?.max_parallel ?? (isStarted && mayRunItemsBeside(started) ? Number.POSITIVE_INFINITY : 1);
+  const isParallel = maxParallel > 1;
   // One command at a time keeps the terminal: Ctrl-C reaches it, and it can prompt on /dev/tty. Parallel commands get
   // process groups of their own, which `stop` and the signal handlers below can end as a whole.
-  const detached = maxParallel > 1 && process.platform !== 'win32';
+  const detached = isParallel && process.platform !== 'win32';
   const reported = new Set<string>();
   const inFlight = new Map<string, { lease: Lease; command: StagedCommand }>();
   // Leases not started yet, in lease order. Steps that share a checkout run one at a time. Distinct worktrees overlap.
@@ -862,6 +916,9 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
   // never runs beside its cancelled attempt.
   const dying = new Map<string, { step: string; lease: Lease; command: StagedCommand }>();
   const base = await headCommit(root);
+  // Outside a git work tree no snapshot can check an answer, so an answer there holds no place and waits for nothing.
+  const checked = (await git(root, ['rev-parse', '--is-inside-work-tree'])).code === 0;
+  const placeOfLease = (lease: Lease): string => (lease.answer && !checked ? lease.attempt : placeOf(lease, root));
   // The prompts that run, by attempt. A prompt that was stopped before its tool started has nothing to report.
   const prompts = new Map<string, { lease: Lease; controller: AbortController; exit: Promise<ReportBody | undefined> }>();
   let question: { hitl: LocalHitl; controller: AbortController; exit: Promise<{ kind: 'question'; line?: string }> } | undefined;
@@ -883,8 +940,6 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
     void running.command.stop();
   };
 
-  // Work the loop does itself between leases: the run's judges.
-  let working: AbortController | undefined;
   let interactiveIgnores: readonly NodeJS.Signals[] = [];
   let signalled: NodeJS.Signals | undefined;
   let wake = (): void => {};
@@ -909,58 +964,54 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interactiveRuns() && interactiveIgnores.includes(signal)) return;
 
-    if (busy() === 0 && !working) return exitOn(signal);
+    if (busy() === 0) return exitOn(signal);
     signalled ??= signal;
 
     for (const { controller } of prompts.values()) controller.abort(signal);
-    working?.abort(signal);
     wake();
   };
 
-  // Runs `work` as that work: the driver handles every stop signal meanwhile, and one stops it.
-  const runHere = async <T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-    const before = handled;
-    const controller = new AbortController();
-    working = controller;
-    handle(STOP_SIGNALS);
-
-    try {
-      return await work(controller.signal);
-    } finally {
-      working = undefined;
-      handle(before);
-    }
-  };
-
-  if (maxParallel > 1) handle(STOP_SIGNALS);
+  if (isParallel) handle(STOP_SIGNALS);
   // The team env, resolved once per turn of the loop: the leases it hands out, their env, and what it masks agree. It
   // masks every value the drive has seen, so a value that changed while an attempt ran stays masked in what it reports.
   let env: WorkflowEnv | undefined;
   const seen: Record<string, string> = {};
+  // Nobody answers here, so the driver offers the run to a person; once it could not, the steps only a person can take fail.
+  let handoff: PersonHandoff | undefined = canHitl ? undefined : { kind: 'offers' };
 
-  const report = async (body: ReportBody, lease: Lease): Promise<WorkflowEnvelope | undefined> => {
+  const report = async (body: ReportBody, lease: Lease, changed?: readonly string[]): Promise<WorkflowEnvelope | undefined> => {
     const secrets = env?.secrets ?? await knownSecrets(config);
-    await maskResultFile(attemptResultPath(config, runId, lease.attempt), secrets);
-    const answer = await managedReport({ config, runId, report: body, secrets, lock });
+    await AttemptResult.mask(attemptResultPath(config, runId, lease.attempt), secrets);
+
+    // The leases still waiting to start keep their whole timeout through this report too.
+    const sent: ReportBody = { ...body, queued: held.map((waiting) => waiting.attempt) };
+
+    const answer = changed === undefined
+      ? await managedReport({ config, runId, report: sent, secrets, lock })
+      : await managedReport({ config, runId, report: sent, secrets, lock, changed });
 
     // Cancelled while it ran: the next `next` lists it in `cancelled`, and the run goes on without it.
     if (isWorkflowError(answer)) return answer.error.code === 'lease_cancelled' ? undefined : answer;
     reported.add(body.attempt);
+    options.started?.(StartedRunSchema.array().catch([]).parse(answer.data.started));
 
     return undefined;
   };
 
   const unstaged = (lease: Lease, failure: WorkflowFailure): ReportBody => ({ attempt: lease.attempt, revision: lease.revision, driver, ...failureReport(failure) });
+  // Why a confined step this driver was leased has no tool here that resolves its model. It hands that lease back and
+  // takes no other, so it does not lease the step again in this process.
+  let handedBack: string | undefined;
 
   try {
     for (;;) {
       if (signalled) return { error: { code: 'interrupted', message: `Stopped by ${signalled} after every command it started exited` } };
       const running = [...inFlight.keys(), ...held.map((lease) => lease.attempt), ...prompts.keys()];
-      const canTakeLease = room();
+      const canTakeLease = room() && handedBack === undefined;
       const resolved = await resolveWorkflowEnv(config);
       const turn = { ...resolved, secrets: rememberSecrets(seen, resolved.secrets) };
       env = turn;
-      const next = await leaseNext(config, runId, driver, { running, canTakeLease, can, autoApprove: options.autoApprove, runMode: mode, base, env: turn, alone: true, prepare: true });
+      const next = await leaseNext(config, runId, driver, { running, queued: held.map((lease) => lease.attempt), canTakeLease, can, autoApprove: options.autoApprove, runMode: mode, handoff, base, env: turn, alone: true, prepare: true, isOneAtATime });
 
       if (signalled) continue;
       // A clone whose steps all settled is not needed any more.
@@ -969,6 +1020,14 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
       if (isWorkflowError(next)) return next;
 
       const cancelled = z.array(z.string()).safeParse(next.data.cancelled);
+      const deadlines = z.record(z.string(), z.string()).safeParse(next.data.deadlines);
+
+      // A lease waiting to start keeps the deadline its restarted clock gives it.
+      for (const [index, lease] of held.entries()) {
+        const deadline = deadlines.success ? deadlines.data[lease.attempt] : undefined;
+
+        if (deadline !== undefined) held[index] = { ...lease, expiresAt: deadline };
+      }
 
       for (const attempt of cancelled.success ? cancelled.data : []) cancel(attempt);
 
@@ -1007,13 +1066,14 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
           return { error: { code: 'driver_stuck', message: `Attempt ${nextLease.attempt} was leased again before it could be reported` } };
         }
 
-        held.push(nextLease);
+        // A confined step runs in its directory, never in a checkout another attempt holds.
+        held.push(nextLease.confined ? { ...nextLease, cwd: nextLease.confined.dir } : nextLease);
       }
 
       const placesBusy = (): Set<string> => new Set([
-        ...[...inFlight.values()].map(({ lease }) => placeOf(lease, root)),
-        ...[...dying.values()].map(({ lease }) => placeOf(lease, root)),
-        ...[...prompts.values()].map(({ lease }) => placeOf(lease, root)),
+        ...[...inFlight.values()].map(({ lease }) => placeOfLease(lease)),
+        ...[...dying.values()].map(({ lease }) => placeOfLease(lease)),
+        ...[...prompts.values()].map(({ lease }) => placeOfLease(lease)),
       ]);
 
       for (let index = 0; !interactiveRuns() && busy() < maxParallel;) {
@@ -1023,8 +1083,8 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         if (lease === undefined || command === undefined) break;
 
         if ([...dying.values()].some((stopping) => stopping.step === lease.step)
-          || placesBusy().has(placeOf(lease, root))
-          || held.slice(0, index).some((earlier) => earlier.prompt !== undefined && placeOf(earlier, root) === placeOf(lease, root))) {
+          || placesBusy().has(placeOfLease(lease))
+          || held.slice(0, index).some((earlier) => earlier.prompt !== undefined && placeOfLease(earlier) === placeOfLease(lease))) {
           index += 1;
           continue;
         }
@@ -1033,19 +1093,36 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         // Setup runs in its own process group, out of the terminal's reach, so the driver handles every stop signal until
         // the command starts. An attached command already has the signals its terminal sends to the whole group; a second
         // would force-quit some tools.
-        const forwarded = maxParallel === 1 ? commandSignalPolicy(await terminalReachesCommand()).forwarded : undefined;
+        const forwarded = !isParallel ? commandSignalPolicy(await terminalReachesCommand()).forwarded : undefined;
 
         if (forwarded) handle(STOP_SIGNALS);
         inFlight.set(lease.attempt, { lease, command: stageThenStart(
           lease,
-          (signal) => stageLease(lease, { config, lock, root, env: turn, mode, signal }),
+          async (signal) => {
+            const staged = await stageLease(lease, { config, lock, root, env: turn, mode, signal });
+
+            return staged ?? refuseDirtyAdoptedCommand({ config, run: lock.run, attempt: lease.attempt });
+          },
           () => {
             if (forwarded) handle(forwarded);
 
             // The lease `env` is set over the step's environment, so its values reach the shell only as variables.
-            return startGroupedCommand({
-              command, cwd: lease.cwd ?? root, env: { ...lease.processEnv ?? process.env, ...lease.env, ...attemptEnv(runId, lease.attempt, mode) }, detached, group: attemptDir(config, runId, lease.attempt),
+            const input: Parameters<typeof startGroupedCommand>[0] = {
+              command, cwd: lease.cwd ?? root, env: { ...lease.processEnv ?? process.env, ...lease.env, ...attemptEnv(config, runId, lease.attempt, mode), [PROGRESS_STREAMS_ENV]: '1' }, detached, group: attemptDir(config, runId, lease.attempt),
+            };
+
+            const { progress } = options;
+
+            if (!progress) return startGroupedCommand(input);
+
+            const shown = lineSplitter((line) => {
+              const { stream, text } = streamOfLine(line);
+              progress(masked(text, turn.secrets), stream);
             });
+
+            const grouped = startGroupedCommand({ ...input, onStderr: shown.write });
+
+            return { ...grouped, exit: grouped.exit.finally(shown.end) };
           },
         ) });
       }
@@ -1054,7 +1131,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
       // interactive one starts only once nothing else runs.
       while (!interactiveRuns() && busy() < maxParallel) {
         const promptAt = held.findIndex((lease) => lease.prompt !== undefined
-          && !placesBusy().has(placeOf(lease, root))
+          && !placesBusy().has(placeOfLease(lease))
           && ![...dying.values()].some((stopping) => stopping.step === lease.step)
           && (!lease.interactive || busy() === 0));
 
@@ -1073,8 +1150,41 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         const ignored = lease.interactive ? commandSignalPolicy(await terminalReachesCommand()).ignored : [];
         const controller = new AbortController();
 
-        if (maxParallel === 1) handle(STOP_SIGNALS);
+        if (!isParallel) handle(STOP_SIGNALS);
         prompts.set(lease.attempt, { lease, controller, exit: (async () => {
+          const { confined: place, prompt } = lease;
+
+          if (lease.answer && prompt !== undefined) {
+            const failure = await stageLease(lease, { config, lock, root, env: turn, mode, signal: controller.signal });
+
+            if (!startable(lease, controller.signal)) {
+              await abandonPlace({ config, lock, attempt: lease.attempt });
+
+              return undefined;
+            }
+
+            if (failure) return unstaged(lease, failure);
+
+            const answered = await runAnswerStep({ config, prompt, output: lease.output, cwd: lease.cwd ?? root, expiresAt: lease.expiresAt, signal: controller.signal, ...lookup });
+
+            // Cancelled while it answered: the engine settles the step, and the reply is not wanted.
+            return controller.signal.aborted ? undefined : { attempt: lease.attempt, revision: lease.revision, driver, ...answered };
+          }
+
+          if (place) {
+            await stopRecordedGroup(attemptDir(config, runId, lease.attempt));
+
+            if (!startable(lease, controller.signal)) return undefined;
+            const secrets = env?.secrets ?? await knownSecrets(config);
+            const ended = await runConfinedStep({ config, run: runId, lease: { ...lease, confined: place }, signal: controller.signal, secrets, ...lookup });
+            const id = { attempt: lease.attempt, revision: lease.revision, driver };
+
+            if (ended.kind === 'ran') return { ...id, ...ended.report };
+            handedBack = ended.reason;
+
+            return { ...id, outcome: 'released' };
+          }
+
           // A role copy is checked and delivered for the tool the step launches, so another tool the member enables does not refuse it.
           const launch = lease.role !== undefined ? launchToolFor({ agent: lease.agent, tool: lease.tool }, config, options.tools ?? {}, await memberTools(config)) : undefined;
           const failure = await stageLease(lease, { config, lock, root, env: turn, mode, signal: controller.signal, launches: launch?.ok ? launch.tool : undefined });
@@ -1088,7 +1198,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
           if (failure) return unstaged(lease, failure);
           interactiveIgnores = ignored;
 
-          return promptReport(config, lock, driver, lease, adapter, options, archive, controller.signal, mode, launch);
+          return promptReport(config, lock, driver, lease, adapter, options, archive, controller.signal, mode, launch, turn.secrets);
         })() });
       }
 
@@ -1109,21 +1219,25 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
           continue;
         }
 
-        // A wait for a call that could not take a lease says nothing about what is left; ask again with room.
-        if (!canTakeLease) continue;
+        // A wait for a call that could not take a lease says nothing about what is left; ask again with room. A driver
+        // that handed back a confined lease never has room again, so it stops on that.
+        if (!canTakeLease && handedBack === undefined) continue;
 
-        // The run waits for the judges of its `sampling: all` entries: this driver judges them itself, up to the run's
-        // deadline, so the next `next` ends a run out of time as timed out.
-        if (wait.judging !== undefined) {
-          const run = await readRun(config, runId);
-          const ends = deadlineSignal(run !== 'missing' && run !== 'corrupt' ? runDeadline(run) : undefined);
-          const judging = await runHere((signal) => judgeRunEntries(config, runId, cwd, AbortSignal.any([signal, ends])));
+        const confinedWait = handedBack ?? (heldForConfined(wait.held) ? wait.held.map((item) => item.reason.replace(/\.$/u, '')).join('; ') : undefined);
 
-          if (signalled) return { error: { code: 'interrupted', message: `Stopped while the judges of run ${runId} ran. Continue with teamai workflow resume ${runId}.` } };
+        if (confinedWait !== undefined) {
+          return { error: { code: 'confined_pending', message: `Run ${runId} waits for a confined tool: ${confinedWait.replace(/\.$/u, '')}. Make one available here, then run teamai workflow resume ${runId}, or drive the run with a driver that offers one.` } };
+        }
 
-          if (judging.kind === 'settled' || judging.kind === 'stopped') continue;
+        // Nobody answers here, so the run goes to a person: offered on teamai-reports, its local state kept.
+        const people = handoff?.kind === 'offers' ? (wait.held ?? []).filter(({ missing }) => missing.includes(HITL)).map(({ step }) => step) : [];
 
-          if (judging.kind === 'skipped') log.info(judging.message);
+        if (people.length > 0) {
+          const unoffered = await offerToPerson(config, runId, cwd);
+
+          if (unoffered === undefined) return handedToPerson(runId, people);
+          handoff = { kind: 'unoffered', reason: unoffered };
+          continue;
         }
 
         const reason = wait.reason ?? 'the next step is not available';
@@ -1159,7 +1273,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         if (exited.line === undefined) return { error: { code: 'interrupted', message: 'The HITL question closed without an answer. Continue with teamai workflow resume.' } };
         const [choice = '', ...words] = exited.line.trim().split(/\s+/);
         const provenance = respondProvenance({ kind: 'terminal', caller: callerProvenance(process.env, { isTTY: true }) });
-        const response: ResponseInput = { step: questionHitl.step, pass: questionHitl.pass, choice, provenance };
+        const response: ResponseInput = { step: questionHitl.step, pass: questionHitl.pass, choice, provenance, queued: { driver, attempts: held.map((lease) => lease.attempt) } };
 
         if (words.length > 0) response.note = words.join(' ');
         const answer = await respondToHitl(config, runId, turn.secrets, response);
@@ -1177,7 +1291,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         const ended = prompts.get(exited.attempt);
         prompts.delete(exited.attempt);
 
-        if (maxParallel === 1) handle([]);
+        if (!isParallel) handle([]);
         const failed = exited.body && ended && await report(exited.body, ended.lease);
 
         if (failed) return failed;
@@ -1188,7 +1302,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
         const stopping = dying.get(exited.attempt);
         dying.delete(exited.attempt);
 
-        if (maxParallel === 1) handle([]);
+        if (!isParallel) handle([]);
 
         if (stopping) await abandonPlace({ config, lock, attempt: stopping.lease.attempt });
         continue;
@@ -1196,7 +1310,7 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
 
       inFlight.delete(exited.attempt);
 
-      if (maxParallel === 1) handle([]);
+      if (!isParallel) handle([]);
       const staged = exited.result;
 
       if (staged.kind === 'stopped') {
@@ -1207,9 +1321,10 @@ async function driveRun(config: LocalConfig, lock: RunLock, cwd: string, given: 
 
       const body = staged.kind === 'unstaged'
         ? unstaged(exited.lease, staged.failure)
-        : await commandReport(config, lock, driver, exited.lease, staged.result);
+        : await commandReport(config, lock, driver, exited.lease, staged.result, turn.secrets);
 
-      const failed = await report(body, exited.lease);
+      // The command did not start. An empty list keeps a host file written after adopt out of the commit.
+      const failed = await report(body, exited.lease, staged.kind === 'unstaged' ? [] : undefined);
 
       if (failed) return failed;
     }

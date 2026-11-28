@@ -10,13 +10,13 @@
 
 ### 项目 checkout
 
-同一仓库的 linked worktree 共用项目的 TeamAI 配置和数据，但每个 checkout 都会在自己的工具目录中接收资源。`init` 和 `pull` 会安装 Git checkout hooks，在新 worktree 中为已启用的工具创建根目录并拉取资源，然后 checkout 命令才会返回。有些 agent 工具创建 worktree 时不跑 Git hooks，比如 Claude Code 的 `EnterWorktree` 和 Codex CLI。这样的 worktree 会在其中第一次开会话或第一次用工具时，在后台按同样方式准备好。
+同一仓库的 linked worktree 共用项目的 TeamAI 配置和数据，但每个 checkout 都会在自己的工具目录中接收 Agent 资源。`init` 和 `pull` 会安装 Git checkout hooks，在新 worktree 中为已启用的工具创建根目录并拉取资源，然后 checkout 命令才会返回。有些 agent 工具创建 worktree 时不跑 Git hooks，比如 Claude Code 的 `EnterWorktree` 和 Codex CLI。这样的 worktree 会在其中第一次开会话或第一次用工具时，在后台按同样方式准备好。
 
 在 superproject worktree 中创建的子模块克隆会继承原始子模块的 TeamAI 配置和数据分区。首次 pull 会根据原始配置为克隆创建工具根目录、将资源投递到这些目录，并安装由该克隆拥有的 hooks。每个 checkout 分别记录 hook 所有权；完整卸载会移除所有 checkout 所记录的 hooks。定向卸载行为见[卸载](./faq.md#卸载)。
 
 ### 独立的 teamai 仓库
 
-团队资产在单独的仓库里。当前项目只是指向它。
+团队资源在单独的仓库里。当前项目只是指向它。
 
 只进当前项目：
 
@@ -54,11 +54,11 @@ teamai pull --team-ref main  # 用团队的默认分支名解除固定
 
 切换版本时，新版本没有的 skill、rule 和 agent 的未修改副本会被移除。修改过的副本会保留，解除固定时会指出哪些修改会被 `push` 发到默认分支。固定期间 `push` 不发送任何内容，`source add`、`source remove` 和写入团队 wiki 的 `import` 会拒绝执行；pull 仍上报用量和 learnings。固定版本的 pull 失败或交付不完整时退出码为 1。`--team-ref` 不能与 `--dry-run` 同用。
 
-此功能要求 workspace 安装，不继承 user scope，且同一团队未在 user scope 安装。不支持 HTTP 或单仓库模式。其他 workspace 保持各自的版本。
+此功能要求 workspace 安装，不继承 user scope，且同一团队未在 user scope 安装。不支持 HTTP 或 self 模式。其他 workspace 保持各自的版本。
 
 ### 不独立
 
-业务仓库自己就是团队仓库。资产写在这个仓库的 `.teamai/` 里。
+业务仓库自己就是团队仓库。资源写在这个仓库的 `.teamai/` 里。
 
 ```bash
 cd /path/to/my-workspace
@@ -102,6 +102,14 @@ sharing:
 ```
 
 `teamai push` 发送所有分布式资源类型——skills、rules、agents、docs、env、hooks、mcp、models、claudemd、learnings、wiki、workflows、prompts、scorers、benchmarks——并按 `--project` 和 `--role` 做命名空间放置。
+
+### 共享指令：`claudemd/` 或 `agentsmd/`
+
+共享指令放在团队仓库的 `claudemd/` 里。约定用 `AGENTS.md` 的团队可以把这个目录命名为 `agentsmd/`——Claude Code 原生读取 `AGENTS.md`，而目录名本身不带别的含义：两种名字下，命名空间布局、按工具投递和文件格式完全一致。
+
+- 两种目录都可以，现有 `claudemd/` 仓库照常工作，不需要迁移。
+- 共享指令文件在它该在的目录里编写、从那里推送，所以团队仓库还只有 `claudemd/` 时也能推入一个 `agentsmd/` 文件。
+- 仓库里**同时有**两个目录时，两个目录的文件都会被收集；同名文件只投递一次，`agentsmd/` 那份优先。名字不同的文件都会投递，各用自己的名字。`teamai doctor` 会说明投递的是哪一份、哪一份没有投递。
 
 ### Git 权限
 
@@ -153,9 +161,9 @@ scripts:
 
 项目是正在做的服务。在当前目录设成这个项目后，会再收到项目上声明的资源。
 
-`knowledge` 包含 rules 和共享指令（`claudemd/`）。项目还可以单独声明 learnings、env、hooks、mcp、models、docs、wiki。
+`knowledge` 包含 rules 和共享指令（`claudemd/`，团队用这个名字时也可以是 `agentsmd/`）。项目还可以单独声明 learnings、env、hooks、mcp、models、docs、wiki。
 
-基准测试套件按 `resources.benchmarks` 分发。`benchmarks/<suite>/` 发给所有人。某个角色或项目列出 `<ns>` 后，`benchmarks/<ns>/<suite>/` 只发给激活了 `<ns>` 的成员，`benchmarks/<ns>/` 下放套件，不能直接放 `suite.yaml`。
+基准测试套件按 `resources.benchmarks` 分发。`benchmarks/<suite>/` 发给所有人。某个角色或项目列出 `<ns>` 后，`benchmarks/<ns>/<suite>/` 只发给激活了 `<ns>` 的成员，`benchmarks/<ns>/` 下放套件，不能直接放 `SUITE.yaml`。
 
 ```yaml
 # manifest/roles.yaml

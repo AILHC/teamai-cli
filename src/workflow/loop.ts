@@ -268,7 +268,9 @@ export function archiveUnder(run: RunState, path: string): void {
     if (!under(state.id)) continue;
     const current = passOf(state);
 
-    for (const pass of [...state.passes ?? [], ...(current ? [current] : [])]) (run.archive ??= []).push({ step: state.id, ...pass, within });
+    const item = state.item === undefined ? {} : { item: state.item };
+
+    for (const pass of [...state.passes ?? [], ...(current ? [current] : [])]) (run.archive ??= []).push({ step: state.id, ...pass, within, ...item });
   }
 
   run.steps = run.steps.filter((state) => !under(state.id));
@@ -343,7 +345,7 @@ export function firstPass(run: RunState, path: string): number {
 }
 
 function expressionPasses(passes: StepPass[]): ExpressionPass[] {
-  return passes.map(({ pass, outcome, outputs, end, results, answer }) => {
+  return passes.map(({ pass, outcome, outputs, pr, end, results, answer }) => {
     const read: ExpressionPass = { pass, outcome };
 
     if (answer) {
@@ -352,6 +354,8 @@ function expressionPasses(passes: StepPass[]): ExpressionPass[] {
     }
 
     if (outputs !== undefined) read.outputs = outputs;
+
+    if (pr) read.pr = pr;
 
     if (end !== undefined) read.end = end;
 

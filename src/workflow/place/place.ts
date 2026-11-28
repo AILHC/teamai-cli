@@ -6,18 +6,18 @@ import type { WorkflowEnv } from '../../env-resolution.js';
 import { observeCheckout, type PreparedAgent } from '../../agent-observation.js';
 import { detectProjectConfig } from '../../config.js';
 import type { RunMode } from '../../launch-context.js';
-import type { LocalConfig } from '../../types.js';
+import { isDataBranch, type LocalConfig } from '../../types.js';
 import { gitCommonDir } from '../../utils/git.js';
 import { redactJson } from '../../utils/redact.js';
 import { attemptEnv } from '../attempt-marker.js';
 import type { LeaseWire } from '../lease-wire.js';
 import type { ReportInput } from '../engine.js';
 import type { RunPass } from '../loop.js';
-import { stageEvidence } from '../scoring-evidence.js';
+import { stageEvidence } from '../../scorers/engine-hooks.js';
 import { attemptDir, AttemptIdSchema, attemptsDir, readRun, type AttemptId, type RunId, type RunLock } from '../store.js';
 import type { RunState, WorkflowFailure } from '../types.js';
 import { type CopyContract, type WorkspaceContract } from '../workspace.js';
-import { clearWorktreeHooks, headCommit, markReadCopy, markSetup, removeWorktree, reopenConfigConflicts, stepCheckout, worktreePath } from '../worktree.js';
+import { clearWorktreeHooks, headCommit, markReadCopy, markSetup, releaseReadCopy, removeWorktree, reopenConfigConflicts, stepCheckout, unchangedOverlayPaths, worktreePath } from '../worktree.js';
 import { adoptRefusal, takeAdopted } from './adopted.js';
 import { cloneEnv, cloneKeyOf, commitClone, markCloneReady, openClone, preparedClone, removeClone, type CloneLease } from './clone.js';
 import { openWorktree } from './created.js';
@@ -27,7 +27,9 @@ import { finishReader, leaveReadCopy, readCopyFailure, stageReader } from './rea
 import { PlaceFinishedSchema, readPlaceRecord, writePlaceRecord, type PlaceRecord } from './record.js';
 import { runSetup } from './setup.js';
 import { finishTeamClone, openTeamClone, removeTeamClone, teamKeyOf } from './team.js';
-import { finishWriter, mergeBranches, rememberConflicts, withUnpushed } from './writer.js';
+import { finishDataCheckout, openDataCheckout, removeDataCheckout } from './data.js';
+import { commitPathsOf } from './worktree-snapshot.js';
+import { finishWriter, mergeBranches, recordMergePreparation, rememberConflicts, unreportedChangesMessage, withUnpushed } from './writer.js';
 
 /**
  * The checkout a driver working from `cwd` makes its places in: `checkout`, the one the run started from, unless `cwd`
@@ -41,7 +43,7 @@ export async function placeRoot({ cwd, checkout }: { cwd: string; checkout: stri
   return here !== null && here !== there ? cwd : checkout;
 }
 
-export { attemptCloneHome, cloneDelivery, cloneHead, commitCacheOf, freshClone, preparedClone, scratchCloneRoot, stageSettledEvidence, sweepClones } from './clone.js';
+export { attemptCloneHome, cloneDelivery, cloneHead, commitCacheOf, firstUnreachable, freshClone, preparedClone, scratchCloneRoot, stageSettledEvidence, sweepClones } from './clone.js';
 
 export { cloneRoleProblem, roleNotDeliveredFailure, worktreeRoleProblem } from './role-copy.js';
 
@@ -93,7 +95,7 @@ export async function adoptedPlaceOf(input: { config: LocalConfig; run: RunId; b
     const read = attempt.success ? await readPlaceRecord(config, run, attempt.data) : undefined;
     const recorded = read?.kind === 'found' ? read.record : undefined;
 
-    if (!recorded || recorded.phase !== 'finished' || !recorded.adopted || recorded.place.role === 'checkout') continue;
+    if (!recorded || recorded.phase !== 'finished' || !recorded.adopted || recorded.place.role === 'checkout' || recorded.place.role === 'data') continue;
 
     if (recorded.place.workspace.branch === branch && (last === undefined || recorded.at > last.at)) last = { dir: recorded.dir, at: recorded.at };
   }
@@ -105,15 +107,19 @@ export async function adoptedPlaceOf(input: { config: LocalConfig; run: RunId; b
  * The lease fields a place reads. Its `expiresAt` bounds setup. A clone gets the step's `tool` installed, for its
  * `role` when it has one, and keeps `envScope.withhold` from its git and its install.
  */
-export type PlaceLease = Pick<LeaseWire, 'attempt' | 'step' | 'prompt' | 'interactive' | 'readOnly' | 'workspace' | 'setup' | 'expiresAt' | 'tool' | 'role' | 'envScope'> & { executor: 'command' | 'prompt' };
+export type PlaceLease = Pick<LeaseWire, 'attempt' | 'step' | 'prompt' | 'answer' | 'interactive' | 'readOnly' | 'writes' | 'workspace' | 'setup' | 'expiresAt' | 'tool' | 'role' | 'envScope'> & { executor: 'command' | 'prompt' };
 
 /** The place fields of `lease`, a lease `next` answered with. */
 export function placeLeaseOf(lease: LeaseWire): PlaceLease {
-  const { attempt, step, command, prompt, interactive, readOnly, workspace, setup, expiresAt, tool, role, envScope } = lease;
+  const { attempt, step, command, prompt, answer, interactive, readOnly, writes, workspace, setup, expiresAt, tool, role, envScope } = lease;
 
   const place: PlaceLease = { attempt, step, executor: command !== undefined ? 'command' : 'prompt' };
 
   if (prompt !== undefined) place.prompt = prompt;
+
+  if (answer) place.answer = true;
+
+  if (writes) place.writes = writes;
 
   if (tool !== undefined) place.tool = tool;
 
@@ -172,7 +178,7 @@ function preparedOf(record: Placed, prompt: string | undefined): PlacePrepared {
 }
 
 function baseOf(record: Placed): PlaceRecordBase {
-  const { version, run, attempt, step, executor, root, dir, adopted, interactive, readOnly, place } = record;
+  const { version, run, attempt, step, executor, root, dir, adopted, interactive, readOnly, writes, place } = record;
 
   const base: PlaceRecordBase = { version, run, attempt, step, executor, root, dir, place };
 
@@ -181,6 +187,8 @@ function baseOf(record: Placed): PlaceRecordBase {
   if (interactive) base.interactive = interactive;
 
   if (readOnly) base.readOnly = readOnly;
+
+  if (writes) base.writes = writes;
 
   return base;
 }
@@ -241,6 +249,8 @@ export async function preparePlace(input: { config: LocalConfig; lock: RunLock; 
   if (lease.interactive) base.interactive = true;
 
   if (lease.readOnly) base.readOnly = true;
+
+  if (lease.writes) base.writes = lease.writes;
 
   if (!workspace) {
     await stageReader(root, placeFiles(config, run, lease.attempt).snapshot);
@@ -361,14 +371,26 @@ async function prepareTeam(input: {
 }): Promise<PlacePrepared> {
   const { config, run, root, lease, workspace, recorded } = input;
 
-  if (recorded?.phase === 'ready' && recorded.place.role === 'team') return preparedOf(recorded, lease.prompt);
-  const opened = await openTeamClone({ config, run, step: lease.step, branch: workspace.branch });
+  if (recorded?.phase === 'ready' && (recorded.place.role === 'team' || recorded.place.role === 'data')) return preparedOf(recorded, lease.prompt);
 
   const base: OpeningBase = {
     version: 1, run, attempt: lease.attempt, step: lease.step, executor: lease.executor, root,
   };
 
   if (lease.interactive) base.interactive = true;
+
+  if (workspace.publish) {
+    const { branch } = workspace;
+
+    if (!isDataBranch(branch)) return { kind: 'failed', failure: { code: 'workspace_base', message: `Step "${lease.step}" publishes to ${branch}, which is not a teamai data branch. Publish to teamai-reports or teamai-learnings.` } };
+    const { dir, at } = await openDataCheckout({ config, run, attempt: lease.attempt, branch });
+    const ready: Placed = { ...base, dir, place: { role: 'data', branch, at }, phase: 'ready' };
+    await writePlaceRecord(config, ready);
+
+    return preparedOf(ready, lease.prompt);
+  }
+
+  const opened = await openTeamClone({ config, run, step: lease.step, branch: workspace.branch });
 
   if ('code' in opened) {
     await removeTeamClone(config, run, workspace.branch);
@@ -451,6 +473,13 @@ async function stageRole(input: {
     const merged = await mergeBranches({ dir, run: base.run, step: lease.step, executor: lease.executor, merge: workspace.merge });
 
     if (merged.kind === 'failed') return merged;
+
+    if (opening.adopted) {
+      const unreadable = await recordMergePreparation(dir);
+
+      if (unreadable) return { kind: 'failed', failure: { code: 'workspace_base', message: `Step "${lease.step}" could not list the merge in ${dir}, so the step did not run. Git said: ${unreadable}.` } };
+    }
+
     const range: Pick<Writer, 'rangeFrom'> = {};
 
     if (rangeFrom) range.rangeFrom = rangeFrom;
@@ -475,8 +504,8 @@ async function stageRole(input: {
   return overlaid(config, preparing, lease);
 }
 
-/** What the overlay of a lease's copy reads of it: the prompt it adds to, and the role and tool it delivers for. */
-type OverlaidLease = Pick<PlaceLease, 'prompt' | 'role' | 'tool'>;
+/** What the overlay of a lease's copy reads of it: the prompt it adds to, the role and tool it delivers for, and whether an answer, which gets none, reads the copy. */
+type OverlaidLease = Pick<PlaceLease, 'prompt' | 'role' | 'tool' | 'answer'>;
 
 type Opening = Extract<PlaceRecord, { phase: 'opening' }>;
 
@@ -495,9 +524,11 @@ type OpeningBase = Omit<PlaceRecordBase, 'dir' | 'place'>;
  */
 async function overlaid(config: LocalConfig, record: Preparing, lease: OverlaidLease, resume: { resume?: true } = {}): Promise<PlacePrepared> {
   const { root, dir, place, setup, expiresAt, step, executor } = record;
-  const { prompt, role, tool } = lease;
+  const { prompt, role, tool, answer } = lease;
 
-  const failure = await applyOverlay({
+  // An answer is one call teamai marks as its own, which runs no hook and gets its context from its prompt, so its
+  // copy stays as the run's base commit has it, with no team files delivered into it.
+  const failure = answer ? undefined : await applyOverlay({
     root, dir, configCommit: place.workspace.configCommit, saved: placeFiles(config, record.run, record.attempt).overlay, step, executor, role, tool, ...resume,
   });
 
@@ -534,6 +565,7 @@ async function settle(config: LocalConfig, record: PlaceRecordBase): Promise<Pla
     case 'checkout':
     case 'clone':
     case 'team':
+    case 'data':
       break;
     case 'reader': {
       const before = await stageReader(record.dir, files.snapshot);
@@ -583,7 +615,7 @@ export async function runPlaceSetup(input: { config: LocalConfig; run: RunId; at
   await markSetup(recorded.dir, 'unfinished');
   const settingUp: SettingUp = { ...baseOf(recorded), phase: 'setting-up' };
   await writePlaceRecord(config, settingUp);
-  const failure = await runSetup({ command: setup.command, dir: recorded.dir, env: { ...scoped.env, ...attemptEnv(run, attempt, mode) }, keys: scope.provide, signal, groupDir: attemptDir(config, run, attempt), expiresAt });
+  const failure = await runSetup({ command: setup.command, dir: recorded.dir, env: { ...scoped.env, ...attemptEnv(config, run, attempt, mode) }, keys: scope.provide, signal, groupDir: attemptDir(config, run, attempt), expiresAt });
 
   if (failure) return setupFailed(config, settingUp, failure);
   await markSetup(recorded.dir, 'finished');
@@ -617,6 +649,7 @@ async function giveUpSetup(config: LocalConfig, record: Extract<PlaceRecord, { p
 
   if (place.role === 'clone') await removeClone(config, record.run, place.workspace.branch);
   else if (place.role === 'team') await removeTeamClone(config, record.run, place.workspace.branch);
+  else if (place.role === 'data') await removeDataCheckout(config, dir);
   else if (record.adopted && place.role !== 'checkout') {
     unrestored = await restoreOverlay({ dir, configCommit: place.workspace.configCommit, saved: overlay });
     await clearWorktreeHooks(dir);
@@ -626,6 +659,30 @@ async function giveUpSetup(config: LocalConfig, record: Extract<PlaceRecord, { p
   await writePlaceRecord(config, abandoned);
 
   return unrestored ? { abandoned, unrestored: unrestoredConfig(unrestored, dir) } : { abandoned };
+}
+
+/**
+ * Why a command must not start in an adopted place, or undefined when it may. A file written after adopt, such as a
+ * host's background setup, is already there: the command does not run, and nothing is committed. The base agent files
+ * prepare checked out over the branch are not that file when they still match the overlay it recorded. A file the
+ * command itself writes during the run is still committed afterwards.
+ */
+export async function refuseDirtyAdoptedCommand(input: { config: LocalConfig; run: RunId; attempt: AttemptId }): Promise<WorkflowFailure | undefined> {
+  const read = await readPlaceRecord(input.config, input.run, input.attempt);
+
+  if (read.kind !== 'found' || read.record.phase !== 'ready' || !read.record.adopted || read.record.executor !== 'command') return undefined;
+  const { dir, step } = read.record;
+  const listed = await commitPathsOf(dir);
+
+  if ('error' in listed) return { code: 'workspace_base', message: `Step "${step}" could not list changes in ${dir} before its command ran, so the command did not run. Git said: ${listed.error}.` };
+  const overlay = await unchangedOverlayPaths(dir, placeFiles(input.config, input.run, input.attempt).overlay, listed.paths);
+
+  if ('error' in overlay) return { code: 'workspace_base', message: `Step "${step}" could not read the base agent files recorded for ${dir} before its command ran, so the command did not run. ${overlay.error}` };
+  const dirty = listed.paths.filter((relative) => !overlay.paths.has(relative)).toSorted((left, right) => left.localeCompare(right));
+
+  if (dirty.length === 0) return undefined;
+
+  return { code: 'unreported_changes', message: unreportedChangesMessage(step, dir, dirty, 'before its command ran, so the command did not run and nothing was committed or pushed.') };
 }
 
 /** How a step ended, as its driver reports it, before its place is finished. */
@@ -644,7 +701,18 @@ type PlaceFinished = z.infer<typeof PlaceFinishedSchema>;
  * committed and pushed, failed steps included. The result is recorded masked with `secrets`, and a second finish
  * returns it. Only an attempt `preparePlace` recorded is finished, so a record gone since fails like an unreadable one.
  */
-export async function finishPlace(input: { config: LocalConfig; lock: RunLock; attempt: AttemptId; end: StepEnd; secrets: Record<string, string> }): Promise<PlaceFinished> {
+export async function finishPlace(input: {
+  config: LocalConfig;
+  lock: RunLock;
+  attempt: AttemptId;
+  end: StepEnd;
+  secrets: Record<string, string>;
+  /**
+   * Paths the skill child's result reported. The check runs only for an adopted writer when this is supplied, including
+   * an empty list. A place TeamAI made ignores it and commits the tree.
+   */
+  changed?: readonly string[];
+}): Promise<PlaceFinished> {
   const { config, lock: { run }, attempt, end, secrets } = input;
   const read = await readPlaceRecord(config, run, attempt);
 
@@ -667,7 +735,7 @@ export async function finishPlace(input: { config: LocalConfig; lock: RunLock; a
     return { outcome: 'failed', message: failure.message, failure };
   }
 
-  const finished = await finishRole(placeFiles(config, run, attempt), recorded, end);
+  const finished = await finishRole(config, placeFiles(config, run, attempt), recorded, end, input.changed);
   await writePlaceRecord(config, { ...baseOf(recorded), phase: 'finished', at: new Date().toISOString(), finished: PlaceFinishedSchema.parse(redactJson(finished, secrets)) });
 
   // Once the step's work is committed, the host's own hooks run again in a place it made.
@@ -743,20 +811,31 @@ function unfinishedPlace(phase: 'opening' | 'preparing' | 'staged' | 'setting-up
   }
 }
 
-async function finishRole(files: PlaceFiles, record: Placed, end: StepEnd): Promise<PlaceFinished> {
+async function finishRole(config: LocalConfig, files: PlaceFiles, record: Placed, end: StepEnd, changed: readonly string[] | undefined): Promise<PlaceFinished> {
   const { place, dir, step, executor } = record;
 
   switch (place.role) {
     case 'checkout': {
       const failure = await finishReader({
         dir, file: files.snapshot, executor, outcome: end.outcome,
-        interactive: record.interactive ? true : undefined, readOnly: record.readOnly ? true : undefined,
+        interactive: record.interactive ? true : undefined, readOnly: record.readOnly ? true : undefined, writes: record.writes,
       });
 
       return failure ? { outcome: 'failed', message: failure.message, failure } : end;
     }
 
     case 'reader': {
+      // The command did not run: the dirt was already in the adopted place. Putting the copy back would delete it.
+      if (record.adopted && end.failure?.code === 'unreported_changes') {
+        const unrestored = await restoreOverlay({ dir, configCommit: place.workspace.configCommit, saved: files.overlay });
+        await releaseReadCopy(dir);
+
+        if (!unrestored) return end;
+        const message = `${end.failure.message} ${unrestoredConfig(unrestored, dir)}`;
+
+        return { outcome: 'failed', message, failure: { ...end.failure, message } };
+      }
+
       const left = await leaveReadCopy({ dir, file: files.snapshot, workspace: place.workspace, found: place.found, saved: files.overlay, attempt: record.attempt, step });
 
       if ('code' in left) return { outcome: 'failed', message: left.message, failure: left };
@@ -783,6 +862,21 @@ async function finishRole(files: PlaceFiles, record: Placed, end: StepEnd): Prom
       return 'code' in finished ? { outcome: 'failed', message: finished.message, failure: finished } : { ...end, changes: finished.changes };
     }
 
+    case 'data': {
+      // A step that failed published nothing, and its checkout goes.
+      if (end.outcome === 'failed') {
+        await removeDataCheckout(config, dir);
+
+        return end;
+      }
+
+      const finished = await finishDataCheckout({ config, dir, step, branch: place.branch, at: place.at });
+
+      if ('code' in finished) return { outcome: 'failed', message: finished.message, failure: finished };
+
+      return finished.message === undefined ? end : { ...end, message: finished.message };
+    }
+
     case 'clone': {
       const committed = await commitClone({
         dir, branch: place.workspace.branch, step, base: place.workspace.base.commit, start: place.rangeFrom, withhold: place.withhold, expiresAt: place.expiresAt,
@@ -794,6 +888,8 @@ async function finishRole(files: PlaceFiles, record: Placed, end: StepEnd): Prom
     case 'writer': {
       const written = await finishWriter({
         dir, step, workspace: place.workspace, conflicts: place.conflicts, saved: files.overlay, failed: end.outcome === 'failed', rangeFrom: place.rangeFrom,
+        reported: record.adopted && changed !== undefined ? changed : undefined,
+        already: end.failure,
       });
 
       const changes = written.changes ? { changes: written.changes } : {};
@@ -864,6 +960,9 @@ export async function abandonPlace(input: { config: LocalConfig; lock: RunLock; 
       // The next attempt clones the team repo again, so nothing here is kept.
       await removeTeamClone(config, run, place.workspace.branch);
       break;
+    case 'data':
+      await removeDataCheckout(config, dir);
+      break;
     case 'reader':
       unrestored = await restoreOverlay({ dir, configCommit: place.workspace.configCommit, saved: files.overlay });
 
@@ -894,6 +993,7 @@ function isWorktreeCopy(place: Extract<PlaceRecord, { place: unknown }>['place']
     case 'checkout':
     case 'clone':
     case 'team':
+    case 'data':
       return false;
     default: {
       const unhandled: never = place;
@@ -934,6 +1034,12 @@ export async function releasePlace(input: { config: LocalConfig; lock: RunLock; 
 
   if (recorded?.phase !== 'opening' && recorded?.place.role === 'team') {
     await removeTeamClone(input.config, input.lock.run, recorded.place.workspace.branch);
+
+    return 'removed';
+  }
+
+  if (recorded?.phase !== 'opening' && recorded?.place.role === 'data') {
+    await removeDataCheckout(input.config, recorded.dir);
 
     return 'removed';
   }

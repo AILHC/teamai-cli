@@ -27,8 +27,8 @@ vi.mock('../utils/logger.js', () => ({
   },
 }));
 
+import { syncScorersThenWorkflows } from '../scorers/team-sync.js';
 import { list, status } from '../status.js';
-import { syncWorkflowDefinitions } from '../workflow/cache.js';
 import type { TeamaiConfig, LocalConfig } from '../types.js';
 import { log } from '../utils/logger.js';
 import { resetWarnOnce } from '../utils/warn-once.js';
@@ -263,20 +263,20 @@ describe('teamai list / status resource coverage', () => {
     const workflow = (name: string, extra = '') => `schemaVersion: v1alpha1\nname: ${name}\ndescription: Review it.\n${extra}steps:\n  - id: review\n    command: node review.js\n`;
     await fse.outputFile(path.join(repoPath, 'workflows', 'review-and-fix.yaml'), workflow('review-and-fix', 'alias: fix\n'));
     await fse.outputFile(path.join(repoPath, 'workflows', 'broken.yaml'), 'schemaVersion: v1alpha1\nname: broken\n');
-    await syncWorkflowDefinitions(localConfig);
+    await syncScorersThenWorkflows(localConfig);
 
     await list('workflows', { source: 'repo' });
     expect(lines).toEqual([
-      '', '=== REPO WORKFLOWS ===', '  broken  (not runnable)', '  fix (review-and-fix)  (team)', '  teamai-benchmark  (default)', '  teamai-self-improvement  (default)', '  teamai-session-to-task  (default)', '  teamai-share-learnings  (default)', '  teamai-share-session  (default)', '',
+      '', '=== REPO WORKFLOWS ===', '  broken  (not runnable)', '  fix (review-and-fix)  (team)', '  teamai-benchmark  (default)', '  teamai-ci-extract-mr  (default)', '  teamai-codebase-deep-enrich  (default)', '  teamai-codebase-enrich  (default)', '  teamai-draft-learning-updates  (default)', '  teamai-finished-sessions  (default)', '  teamai-import-from-iwiki  (default)', '  teamai-import-from-mr  (default)', '  teamai-import-from-repo  (default)', '  teamai-import-learnings  (default)', '  teamai-import-rules  (default)', '  teamai-new-scorer  (default)', '  teamai-promote-learning  (default)', '  teamai-score  (default)', '  teamai-self-improvement  (default)', '  teamai-session-to-task  (default)', '  teamai-sessions-to-tasks  (default)', '  teamai-share-learnings  (default)', '  teamai-share-learnings-from-sessions  (default)', '  teamai-share-session  (default)', '  teamai-try-scorer  (default)', '',
     ]);
 
     await fse.outputFile(path.join(repoPath, 'workflows', 'teamai-share-session.yaml'), workflow('teamai-share-session', 'alias: share-session\n'));
-    await syncWorkflowDefinitions(localConfig);
+    await syncScorersThenWorkflows(localConfig);
     lines.length = 0;
 
     await list('workflows', { source: 'repo' });
     expect(lines).toEqual([
-      '', '=== REPO WORKFLOWS ===', '  broken  (not runnable)', '  fix (review-and-fix)  (team)', '  teamai-benchmark  (default)', '  teamai-self-improvement  (default)', '  teamai-session-to-task  (default)', '  teamai-share-learnings  (default)', '  share-session (teamai-share-session)  (team)', '',
+      '', '=== REPO WORKFLOWS ===', '  broken  (not runnable)', '  fix (review-and-fix)  (team)', '  teamai-benchmark  (default)', '  teamai-ci-extract-mr  (default)', '  teamai-codebase-deep-enrich  (default)', '  teamai-codebase-enrich  (default)', '  teamai-draft-learning-updates  (default)', '  teamai-finished-sessions  (default)', '  teamai-import-from-iwiki  (default)', '  teamai-import-from-mr  (default)', '  teamai-import-from-repo  (default)', '  teamai-import-learnings  (default)', '  teamai-import-rules  (default)', '  teamai-new-scorer  (default)', '  teamai-promote-learning  (default)', '  teamai-score  (default)', '  teamai-self-improvement  (default)', '  teamai-session-to-task  (default)', '  teamai-sessions-to-tasks  (default)', '  teamai-share-learnings  (default)', '  teamai-share-learnings-from-sessions  (default)', '  share-session (teamai-share-session)  (team)', '  teamai-try-scorer  (default)', '',
     ]);
   });
 
@@ -286,11 +286,21 @@ describe('teamai list / status resource coverage', () => {
     await fse.outputFile(path.join(repoPath, 'scorers', 'quality.md'), scorer);
     await fse.outputFile(path.join(repoPath, 'scorers', 'tests.md'), scorer);
     await fse.outputFile(path.join(repoPath, 'scorers', 'scoring.yaml'), 'batch: true\n');
-    await syncWorkflowDefinitions(localConfig);
+    await syncScorersThenWorkflows(localConfig);
 
     await status({});
 
     expect(lines.filter((line) => line.startsWith('  scorers: '))).toEqual(['  scorers: 2', '  scorers: 2 (quality, tests)']);
+  });
+
+  it('status counts a suite as one, whether it is written as SUITE.yaml or suite.yaml', async () => {
+    await fse.outputFile(path.join(repoPath, 'benchmarks', 'fix', 'SUITE.yaml'), 'name: fix\n');
+    await fse.outputFile(path.join(repoPath, 'benchmarks', 'fix', 'tasks', 'one.yaml'), 'title: One\n');
+    await fse.outputFile(path.join(repoPath, 'benchmarks', 'lint', 'suite.yaml'), 'name: lint\n');
+
+    await status({});
+
+    expect(lines).toContain('  benchmarks: 2');
   });
 
   it('status counts nested rule files', async () => {
@@ -299,6 +309,13 @@ describe('teamai list / status resource coverage', () => {
     await status({});
     const out = lines.join('\n');
     expect(out).toMatch(/rules:\s*1/);
+  });
+
+  it('status counts a rule folder as one rule, whatever files it holds (#1787)', async () => {
+    for (const file of ['api-style/RULE.md', 'api-style/RULE.zh.md', 'api-style/checklist.md', 'style.md']) await fse.outputFile(path.join(repoPath, 'rules', file), '# Rule\n');
+    await status({});
+    const out = lines.join('\n');
+    expect(out).toMatch(/rules:\s*2\b/);
   });
 
   it('status counts nested docs and excludes hidden files at every depth', async () => {

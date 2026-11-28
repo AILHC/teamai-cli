@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import semver from 'semver';
 import { z } from 'zod';
-import { isToolId } from './tools.js';
+import { hookSyntaxOf, isToolId } from './tools.js';
+import { existingSharedInstructionDirs, shadowedSharedInstructionFiles } from './shared-instruction-source.js';
 import { expandHome, listFilesRecursive, pathExists, readFileSafe, readJsonObject } from './utils/fs.js';
 import {
   DEFAULT_TOOL_PATHS, getDataHome, getMcpSharing, getTeamaiHome, isAgentExcluded, isGitExcludeEnabled, managedMcpManifestKey, MUSE_TOOL_ID,
@@ -26,7 +27,6 @@ import {
   SHELL_PROFILE_CANDIDATE_NAMES,
 } from './utils/shell-profile.js';
 import { getUserHome } from './utils/home.js';
-import { loadStateForScope } from './config.js';
 import { installOf, isInstalledFor, locate, ownOf, skillToolRoot, unreadWrites, workspaceHooksOf, writable, writesOf, type DirPlace, type FilesChannel, type Install, type Location, type ReadGate, type Session, type Unread } from './locate.js';
 import { readGateCheckName, readGateVerdict, type Held } from './read-gates.js';
 import { amongPlaces, placesRecordOf, samePlaces } from './resources/places.js';
@@ -454,9 +454,8 @@ export async function buildSkillDirChecks(ctx: DoctorContext): Promise<Check[]> 
   const located = await writableSkillLocations(ctx);
 
   if (located.length === 0) return [];
-  const { checkoutRecordKey } = await import('./pull.js');
-  const key = await checkoutRecordKey(ctx.localConfig);
-  const recorded = key === undefined ? undefined : placesRecordOf((await loadStateForScope(ctx.localConfig)).lastPullByWorkspace?.[key])?.skills;
+  const { deliveringCheckoutRecord } = await import('./pull.js');
+  const recorded = placesRecordOf(await deliveringCheckoutRecord(ctx.localConfig))?.skills;
 
   const unmoved = async (tool: string, where: Location<'skills'>): Promise<boolean> => {
     const wrote = recorded?.[tool];
@@ -669,9 +668,8 @@ export async function buildRecordedPlaceChecks(ctx: DoctorContext, resource: 'ru
 
   if (located.length === 0) return [];
   const words = RECORDED_WORDS[resource];
-  const { checkoutRecordKey } = await import('./pull.js');
-  const key = await checkoutRecordKey(ctx.localConfig);
-  const recorded = key === undefined ? undefined : placesRecordOf((await loadStateForScope(ctx.localConfig)).lastPullByWorkspace?.[key])?.[resource];
+  const { deliveringCheckoutRecord } = await import('./pull.js');
+  const recorded = placesRecordOf(await deliveringCheckoutRecord(ctx.localConfig))?.[resource];
   const checks: Check[] = [];
 
   for (const { tool, own, writes, unread } of located) {
@@ -992,7 +990,7 @@ async function buildRulesActivationChecks(ctx: DoctorContext, items: ResourceIte
 
   if (soul !== undefined) {
     const { readSoulRules } = await import('./hermes-config.js');
-    const expected = await inlinedRulesText(items);
+    const expected = await inlinedRulesText(items, { teamConfig, localConfig });
     const delivered = await readSoulRules(soul);
     checks.push({
       name: 'Team rules are inlined in Hermes SOUL.md',
@@ -1041,7 +1039,8 @@ async function buildCursorUserRulesHookChecks(ctx: DoctorContext): Promise<Check
   const builtin = await readBuiltinOverride(localConfig);
   const disabledByTeam = builtin.known && (builtin.override?.disabled ?? []).includes('Hook dispatch session-start');
   const file = path.join(resolveBaseDir(localConfig), toolPath.settings);
-  const read = await readJsonObject(file);
+  const syntax = hookSyntaxOf('cursor');
+  const read = await readJsonObject(file, syntax);
   const hooks = read.kind === 'ok' ? CursorHooksSchema.parse(read.value).hooks : undefined;
 
   const registered = hooks !== undefined && hooks.sessionStart.some((entry) => {
@@ -1056,7 +1055,7 @@ async function buildCursorUserRulesHookChecks(ctx: DoctorContext): Promise<Check
     + 'elsewhere the teamai sessionStart hook adds the team rules and instructions';
 
   const fix = read.kind === 'invalid'
-    ? `${why}, but ${file} is not valid JSON (${read.error}), so Cursor runs no hooks from it and those workspaces `
+    ? `${why}, but ${file} does not parse (${read.error}), so Cursor runs no hooks from it and those workspaces `
       + 'get none of them. Fix the file by hand (teamai does not rewrite a file it cannot parse), then run '
       + '`teamai hooks inject`.'
     : !registered && disabledByTeam
@@ -1082,7 +1081,8 @@ async function buildCursorUserRulesHookChecks(ctx: DoctorContext): Promise<Check
   const { buildHandlerRegistry } = await import('./hook-handlers.js');
   const envHint = buildHandlerRegistry().find((registration) => registration.handler.name === 'team-env-hint');
   const reply = await envHint?.handler.execute({ hook_event_name: 'SessionStart' }, 'cursor', localConfig) ?? null;
-  const envText = reply === null ? '' : String(JSON.parse(reply)?.hookSpecificOutput?.additionalContext ?? '');
+  const textReply = z.string().safeParse(reply);
+  const envText = !textReply.success ? '' : String(JSON.parse(textReply.data)?.hookSpecificOutput?.additionalContext ?? '');
   const length = (envText === '' ? text : `${text}\n${envText}`).trim().length;
   checks.push({
     name: 'Team rules and the team env hint fit one Cursor hook reply',
@@ -1312,7 +1312,7 @@ async function buildUserRulesFileChecks(ctx: DoctorContext, items: ResourceItem[
   const { inlineRulesLabelOf, inlineRulesLocationOf, teamRulesBlock, unreadableConfigOf } = await import('./resources/rules.js');
   const { isCodexTool } = await import('./utils/tool-names.js');
   const { TEAMAI_TEAM_RULES_START, TEAMAI_TEAM_RULES_END, scopedToolPaths: scopedPaths } = await import('./types.js');
-  const expected = await teamRulesBlock(items);
+  const expected = await teamRulesBlock(items, { teamConfig, localConfig });
   const install = installOf(teamConfig, localConfig);
   const checks: Check[] = [];
 
@@ -1590,9 +1590,8 @@ export async function buildAgentPlaceChecks(ctx: DoctorContext): Promise<Check[]
   const located = await writableAgentLocations(ctx);
 
   if (located.length === 0) return [];
-  const { checkoutRecordKey } = await import('./pull.js');
-  const key = await checkoutRecordKey(ctx.localConfig);
-  const recorded = key === undefined ? undefined : placesRecordOf((await loadStateForScope(ctx.localConfig)).lastPullByWorkspace?.[key])?.agents;
+  const { deliveringCheckoutRecord } = await import('./pull.js');
+  const recorded = placesRecordOf(await deliveringCheckoutRecord(ctx.localConfig))?.agents;
   const checks: Check[] = [];
 
   for (const { tool, own, where } of located) {
@@ -1707,12 +1706,13 @@ async function teamMcpForDoctor(ctx: DoctorContext): Promise<TeamMcpForDoctor> {
   if (!getMcpSharing(teamConfig).autoApply) return { kind: 'none' };
 
   const { resolveMcpTargets, mcpTargetExcluded } = await import('./mcp-reconcile.js');
-  const { mcpEntryReader, teamMcpToDef } = await import('./resources/mcp.js');
-  const { describeEntryFailure, resolveEntriesFor } = await import('./namespaced-entries.js');
-  const resolution = await resolveEntriesFor(mcpEntryReader, localConfig);
+  const { TEAM_MCP_ENTRIES, teamMcpDef } = await import('./resources/mcp.js');
+  const { LayeredEntries } = await import('./resources/layered-entries.js');
+  const { describeEntryFailure } = await import('./namespaced-entries.js');
+  const resolution = await LayeredEntries.resolve(TEAM_MCP_ENTRIES, localConfig);
 
   if (resolution.kind === 'failed') return { kind: 'unreadable', fix: describeEntryFailure(resolution.failure) };
-  const teamDefs = resolution.entries.map((entry) => teamMcpToDef(entry.entry));
+  const teamDefs = resolution.entries.map((entry) => teamMcpDef(localConfig, entry));
 
   if (teamDefs.length === 0) return { kind: 'none' };
   const targets = (await resolveMcpTargets(teamConfig, localConfig)).filter((target) => !mcpTargetExcluded(localConfig, target));
@@ -1903,7 +1903,11 @@ export async function buildMcpDeliveryChecks(ctx: DoctorContext): Promise<Check[
           + '`env/env.yaml` or an active `env/<ns>/env.yaml`, whose top-level key is `variables:` — a plain `KEY: value` mapping '
           + `parses as no variables at all. Then run \`teamai pull\`.${declare}`]),
       ...member.map((name) => describeKeptMemberServer(name, target.file)),
-      ...member.length > 0 ? ['Or run `teamai mcp inject --force` to replace it with the team\'s.'] : []];
+      // `teamai skill exclude` is the documented way to keep a server of one's own under a team name (#1746): `pull` skips
+      // it by name, and doctor stops reporting it, so a member whose setup differs deliberately goes green without
+      // overwriting either side.
+      ...member.length > 0 ? [`Or run \`teamai skill exclude add ${member.join(' ')}\` to keep yours and stop delivering the team's, `
+        + 'or `teamai mcp inject --force` to replace yours with the team\'s.'] : []];
 
     checks.push({
       name: `MCP servers delivered to ${mcpTargetAgent(target)}`,
@@ -2109,13 +2113,13 @@ export async function buildMcpGitExcludeCheck(ctx: DoctorContext): Promise<Check
   const { readResolvedMcpFiles } = await import('./mcp-resolved-files.js');
   const { gitPathOf, gitTracking, gitTracks } = await import('./git-exclude.js');
   const { sameServerKey } = await import('./resources/mcp-format.js');
-  const { mcpEntryReader, teamMcpToDef } = await import('./resources/mcp.js');
-  const { resolveEntriesFor } = await import('./namespaced-entries.js');
+  const { TEAM_MCP_ENTRIES, teamMcpDef } = await import('./resources/mcp.js');
+  const { LayeredEntries } = await import('./resources/layered-entries.js');
   const { loadProjectMcpManifest } = await import('./utils/mcp-manifest.js');
 
   // Unreadable team servers still leave teamai's entries on disk: judged by the manifest, as pull does.
-  const resolution = await resolveEntriesFor(mcpEntryReader, localConfig);
-  const teamDefs = resolution.kind === 'failed' ? null : resolution.entries.map((entry) => teamMcpToDef(entry.entry));
+  const resolution = await LayeredEntries.resolve(TEAM_MCP_ENTRIES, localConfig);
+  const teamDefs = resolution.kind === 'failed' ? null : resolution.entries.map((entry) => teamMcpDef(localConfig, entry));
   let manifest: ManagedMcpManifest | undefined;
   let vars: Record<string, string> | undefined;
   let ledger: Record<string, ResolvedMcpFile> | undefined;
@@ -2228,6 +2232,27 @@ export async function buildEntryScopeKeyCheck(ctx: DoctorContext): Promise<Check
 }
 
 /**
+ * A team timeout for the TodoWrite entry, which teamai stopped installing when
+ * the hint moved into the wildcard pass (#1788), applies to nothing. A note,
+ * not a check: nothing is broken, so a team's `teamai doctor` stays green. Its
+ * `builtin.disabled` listing still turns the hint off, so only the override is
+ * noted.
+ */
+export async function retiredBuiltinOverrideNotes(ctx: DoctorContext): Promise<string[]> {
+  const { readBuiltinOverride } = await import('./resources/hooks.js');
+  const { POST_TOOL_USE_WILDCARD_KEY, RETIRED_TODOWRITE_HOOK_KEY } = await import('./builtin-hooks.js');
+  const builtin = await readBuiltinOverride(ctx.localConfig);
+
+  if (!builtin.known || builtin.override?.overrides?.[RETIRED_TODOWRITE_HOOK_KEY] === undefined) return [];
+
+  return [
+    `hooks/hooks.yaml sets a timeout under \`builtin.overrides\` for \`${RETIRED_TODOWRITE_HOOK_KEY}\`, an entry teamai no longer installs: `
+      + `the TodoWrite hint runs in \`${POST_TOOL_USE_WILDCARD_KEY}\`, so this timeout is ignored. `
+      + `Remove it from hooks/hooks.yaml; a timeout for \`${POST_TOOL_USE_WILDCARD_KEY}\` applies to every tool call.`,
+  ];
+}
+
+/**
  * A failing check for hooks, model profiles and team secrets that do not
  * resolve: pull keeps what is installed and says why once, then every later
  * run is silent, and `teamai status` sends the member here. Env and MCP report
@@ -2293,8 +2318,9 @@ async function resolveEntryTypes(
   const { entryLayout, resolveEntriesFor } = await import('./namespaced-entries.js');
   const { envEntryReader } = await import('./resources/env.js');
   const { SECRETS_LAYOUT, secretsEntryReader } = await import('./resources/secrets.js');
-  const { hooksEntryReader } = await import('./resources/hooks.js');
-  const { mcpEntryReader } = await import('./resources/mcp.js');
+  const { TEAM_HOOK_ENTRIES } = await import('./resources/hooks.js');
+  const { TEAM_MCP_ENTRIES } = await import('./resources/mcp.js');
+  const { LayeredEntries } = await import('./resources/layered-entries.js');
   const { modelsEntryReader } = await import('./models/profile.js');
 
   return [
@@ -2306,10 +2332,10 @@ async function resolveEntryTypes(
     },
     {
       layout: entryLayout('hooks'),
-      resolution: await resolveEntriesFor(hooksEntryReader, localConfig),
+      resolution: await LayeredEntries.resolve(TEAM_HOOK_ENTRIES, localConfig),
       checkName: 'Team hooks can be resolved',
     },
-    { layout: entryLayout('mcp'), resolution: await resolveEntriesFor(mcpEntryReader, localConfig), checkName: null },
+    { layout: entryLayout('mcp'), resolution: await LayeredEntries.resolve(TEAM_MCP_ENTRIES, localConfig), checkName: null },
     {
       layout: entryLayout('models'),
       resolution: await resolveEntriesFor(modelsEntryReader, localConfig),
@@ -2815,12 +2841,20 @@ export async function buildNamespaceNotes(ctx: DoctorContext): Promise<string[]>
 
   if (team.mode === 'legacy') {
     const firstLevelRules = team.rules.filter((rule) => rule.name.split('/').length <= 2);
+    // A file the two source directories both define is reported by the
+    // shadowing note below, which says which copy is delivered. The legacy
+    // note is about duplicates WITHIN one directory (a namespace file and
+    // the root file of the same name), so only the SHADOWED copies stay out
+    // of it — the delivered copy is still there, and dropping it would hide
+    // a duplicate that is really in the block.
+    const shadowed = team.shadowed;
 
     // claudemd file names at the root and one level down, as the block collects them.
     // listFilesRecursive joins with '/' on every platform.
     const claudemdFiles = team.claudemdFiles
-      .map((file) => file.split('/'))
-      .filter((segments) => segments.length <= 2 && (segments[segments.length - 1] ?? '').endsWith('.md'));
+      .map((entry) => ({ dir: entry.dir, segments: entry.file.split('/') }))
+      .filter((entry) => entry.segments.length <= 2 && (entry.segments[entry.segments.length - 1] ?? '').endsWith('.md'))
+      .filter((entry) => !shadowed.some((s) => s.path === entry.segments.join('/') && s.shadowedIn.includes(entry.dir)));
 
     return [
       ...repeatedNames(team.skills, (item) => item.name, (item) => item.relativePath).map(([name, sources]) => (
@@ -2828,9 +2862,14 @@ export async function buildNamespaceNotes(ctx: DoctorContext): Promise<string[]>
       ...repeatedNames(firstLevelRules, (item) => path.posix.basename(item.name), (item) => item.relativePath)
         .map(([name, sources]) => (
           `rules: "${name}" is defined in ${listed(sources)} (legacy mode: each is delivered at its own path)`)),
-      ...repeatedNames(claudemdFiles, (segments) => segments[segments.length - 1] ?? '', (segments) => `claudemd/${segments.join('/')}`)
+      ...repeatedNames(
+        claudemdFiles,
+        (entry) => entry.segments[entry.segments.length - 1] ?? '',
+        (entry) => `${entry.dir}/${entry.segments.join('/')}`,
+      )
         .map(([name, sources]) => (
           `claudemd: "${name}" is defined in ${listed(sources)} (legacy mode: all of them are in the managed block)`)),
+      ...shadowedNotes(shadowed),
     ];
   }
 
@@ -2839,7 +2878,22 @@ export async function buildNamespaceNotes(ctx: DoctorContext): Promise<string[]>
     ...(team.agents.kind === 'resolved' ? team.agents.overrides : []).map((override) => describeOverride('agents', override)),
     ...team.rules.overrides.map((override) => describeOverride('rules', override)),
     ...team.claudemd.overrides.map((override) => describeOverride('claudemd', override)),
+    // Only the conflicts this member actually receives: a namespace their
+    // role does not carry is not delivered by pull, so reporting it would
+    // name a copy that never reaches them.
+    ...shadowedNotes(team.shadowed.filter((entry) => team.claudemd.paths.includes(entry.deliveredPath))),
   ];
+}
+
+/**
+ * A shared-instruction file defined in more than one source directory: pull
+ * delivers one copy, so the note names the copy it delivers and the ones it
+ * leaves out (#1682).
+ */
+function shadowedNotes(shadowed: readonly { path: string; deliveredPath: string; deliveredFrom: string; shadowedIn: string[] }[]): string[] {
+  return shadowed.map((entry) => (
+    `claudemd: "${entry.path}" is delivered from ${entry.deliveredFrom}/; `
+    + `${listed(entry.shadowedIn.map((dir) => `${dir}/`))} not delivered`));
 }
 
 /** What `buildNamespaceNotes` reads from the team repo; throws when a manifest cannot be read. */
@@ -2847,13 +2901,22 @@ async function readNamespaceNoteInputs(teamConfig: TeamaiConfig, localConfig: Lo
   const desired = await import('./resources/desired.js');
   const { getHandler } = await import('./resources/index.js');
   const roleContext = await desired.buildRolePullContext(localConfig);
+  // A file name defined in both source directories is delivered once, from
+  // the preferred one. The note says so in both modes (#1682).
+  const shadowed = await shadowedSharedInstructionFiles(localConfig.repo.localPath);
 
   if (!roleContext) {
     return {
       mode: 'legacy' as const,
       skills: await getHandler('skills').scanTeamForPull(teamConfig, localConfig),
       rules: await getHandler('rules').scanTeamForPull(teamConfig, localConfig),
-      claudemdFiles: await listFilesRecursive(path.join(localConfig.repo.localPath, 'claudemd')),
+      // The shared-instruction source directory the team repo uses:
+      // `claudemd/` or `agentsmd/` (#1682). Each file carries its own source
+      // directory, so the note can name where a duplicate came from.
+      claudemdFiles: (await Promise.all((await existingSharedInstructionDirs(localConfig.repo.localPath))
+        .map(async (dir) => (await listFilesRecursive(path.join(localConfig.repo.localPath, dir)))
+          .map((file) => ({ dir, file }))))).flat(),
+      shadowed,
     };
   }
 
@@ -2863,6 +2926,7 @@ async function readNamespaceNoteInputs(teamConfig: TeamaiConfig, localConfig: Lo
     agents: await desired.resolveDesiredAgents(teamConfig, localConfig, roleContext),
     rules: await desired.resolveDesiredRules(teamConfig, localConfig, roleContext),
     claudemd: await desired.collectClaudemdFiles(localConfig, roleContext),
+    shadowed,
   };
 }
 

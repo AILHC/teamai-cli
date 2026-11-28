@@ -1,6 +1,6 @@
 /**
  * The clone place a step opens with `workspace: { clone: … }`: a fresh clone of the place's commit with its own `.git`,
- * no remotes and its hooks off, fetched offline from the run's checkout or the commit cache, and the team assets the
+ * no remotes and its hooks off, fetched offline from the run's checkout or the commit cache, and the team resources the
  * place names installed by a `teamai pull` whose HOME is the clone's own. Every step that continues it runs there, and
  * its commits stay there: nothing is pushed.
  *
@@ -25,8 +25,6 @@ import { loadTeamConfig, refreshRoleAssignment, saveLocalConfigForScope } from '
 import { stepEnvironment } from '../../env-exec.js';
 import { removeGitHook } from '../../git-hook.js';
 import { createProjectToolRoots } from '../../project-agent-root.js';
-import { scoresDir } from '../../scorers/attempts.js';
-import { removeSubjectEvidence } from '../../scorers/evidence.js';
 import { homeVariables, isToolId, TOOLS } from '../../tools.js';
 import { roleDeclaration } from '../../roles.js';
 import { getDataHome, LocalConfigSchema, type LocalConfig } from '../../types.js';
@@ -40,7 +38,7 @@ import { CommitSchema, type ClonePlace, type InstalledTeam, type TeamSelection }
 import { runDeadline } from '../limits.js';
 import { runPasses } from '../loop.js';
 import { stepDefinitions } from '../scope.js';
-import { stageEvidence } from '../scoring-evidence.js';
+import { removeStagedEvidence, stageEvidence } from '../../scorers/engine-hooks.js';
 import { settled } from '../step-state.js';
 import { findAttemptRun } from '../run-location.js';
 import { readRun, runsDir, type RunId } from '../store.js';
@@ -50,7 +48,7 @@ import { cloneBranchOf } from '../workspace.js';
 import { cloneRoleProblem, copyKnowledgePaths, launchedTools, roleCopyRefusal, roleNotDeliveredFailure, type CloneRoleGap } from './role-copy.js';
 import { commitWithout } from './team-without.js';
 import { teamClonesOf } from './team.js';
-import { AGENT_PATHS, boundedGit, commitWork, recordConfigOverlay, replaceConfig, restoreUneditedConfig, saveConfig, savedConfigPaths, untrustedGit, type Git } from '../worktree.js';
+import { AGENT_PATHS, boundedGit, commitWork, git as memberGit, recordConfigOverlay, replaceConfig, restoreUneditedConfig, saveConfig, savedConfigPaths, untrustedGit, type Git } from '../worktree.js';
 
 /**
  * The commit a clone's install pulled for a treatment without some paths, which teamai made of `revision` without them.
@@ -111,11 +109,31 @@ async function readReceipt(file: string): Promise<CloneReceipt | undefined> {
 
 /**
  * Where a clone fetches commits it starts from, which the run's checkout may lack, such as a shallow CI checkout's,
- * and commits no repo holds, such as those a benchmark makes of its suite files. `repo` keys it and is never fetched.
- * Safe to delete only while no run of `repo` is open.
+ * and commits no repo holds, such as those a benchmark makes of its suite files. `repo` keys it; a clone never fetches
+ * from it, and only {@link firstUnreachable} does. Safe to delete only while no run of `repo` is open.
  */
 export function commitCacheOf(config: LocalConfig, repo: string): string {
   return path.join(getDataHome(config), 'benchmarks', 'objects', `${createHash('sha256').update(repo).digest('hex').slice(0, 16)}.git`);
+}
+
+/**
+ * The first of `commits` neither `checkout`, when given, nor the bare repo `cache` has, after a fetch by SHA from
+ * `repo` into the cache, with the member's own credentials.
+ */
+export async function firstUnreachable(input: { cache: string; repo: string; commits: readonly string[]; checkout?: string }): Promise<string | undefined> {
+  const { cache, repo, commits, checkout } = input;
+  const has = async (dir: string, commit: string): Promise<boolean> => (await memberGit(dir, ['cat-file', '-e', `${commit}^{commit}`])).code === 0;
+
+  for (const commit of commits) {
+    if ((checkout !== undefined && await has(checkout, commit)) || await has(cache, commit)) continue;
+    await fs.mkdir(cache, { recursive: true });
+    const made = await memberGit(cache, ['init', '-q', '--bare']);
+    const fetched = made.code === 0 && (await memberGit(cache, ['fetch', '-q', '--no-tags', repo, `${commit}:refs/benchmark/${commit}`])).code === 0;
+
+    if (!fetched || !await has(cache, commit)) return commit;
+  }
+
+  return undefined;
 }
 
 /** What opening a clone place reads of its lease. */
@@ -196,7 +214,7 @@ export async function openClone(input: { config: LocalConfig; run: RunId; checko
 }
 
 /**
- * Puts back, for a later step in the clone, the team assets its install delivered, which the last step's commit took
+ * Puts back, for a later step in the clone, the team resources its install delivered, which the last step's commit took
  * out with the clone's other agent files, and records them as the overlay again, so they are not that step's edits.
  * A clone that installs no team kept no copy of them; one whose overlay is still on has its `saved`.
  */
@@ -313,7 +331,7 @@ export async function commitClone(input: { dir: string; branch: string; step: st
   const unrestored = await isDirectory(saved) ? await restoreUneditedConfig(dir, start, saved, git) : undefined;
 
   if (unrestored !== undefined) {
-    return { code: 'workspace_base', message: `Step "${step}" ran, but the team assets delivered into its clone could not be told apart from its edits, so nothing was committed: ${unrestored}` };
+    return { code: 'workspace_base', message: `Step "${step}" ran, but the team resources delivered into its clone could not be told apart from its edits, so nothing was committed: ${unrestored}` };
   }
 
   const committed = await commitWork(dir, `teamai: ${step}`, start, git);
@@ -400,8 +418,8 @@ export async function sweepClones(config: LocalConfig, runId?: string): Promise<
 /**
  * Stages, from its clone, the evidence the judges of each workflow step in `succeeded` read, when it runs in a clone:
  * `succeeded` holds the steps the operation about to save `run` settled `success`. Such a step settles once its last
- * step does, under the run lock, so its evidence exists before that save makes its judge entry or a dependent visible.
- * A prompt's evidence is staged by its report. Evidence already staged is kept, so a later step in the clone never
+ * step does, under the run lock, so its evidence exists before that save makes a dependent visible, or the run that
+ * judges it can start. A prompt's evidence is staged by its report. Evidence already staged is kept, so a later step in the clone never
  * overwrites it. Reading the clone stops at the run's deadline, so a large checkout never holds the run lock past it.
  */
 export async function stageSettledEvidence(config: LocalConfig, run: RunState, succeeded: readonly string[]): Promise<void> {
@@ -433,7 +451,7 @@ async function removeUnjudgedEvidence(config: LocalConfig, run: RunState, inClon
     ...run.steps.filter((state) => inClone(state.id)).map((state) => ({ step: state.id, pass: state.pass ?? 1 })),
   ];
 
-  await removeSubjectEvidence(scoresDir(config), staged.flatMap((subject) => (succeeded.has(`${subject.step}#${subject.pass}`) ? [] : [{ runId: run.id, ...subject }])));
+  await removeStagedEvidence(config, staged.flatMap((subject) => (succeeded.has(`${subject.step}#${subject.pass}`) ? [] : [{ runId: run.id, ...subject }])));
 }
 
 /**
@@ -541,7 +559,7 @@ async function installTeam(input: {
 
   if (!anchors) return failed(`The clone ${clone} is not a git repository teamai can install into.`);
   const home = path.join(root, 'h');
-  const partition = path.join(home, '.teamai', 'projects', projectSlug(anchors.projectAnchor));
+  const partition = path.join(home, '.teamai', 'projects', projectSlug(anchors.repoAnchor));
   const source = member.repo.localPath;
   const bare = path.join(root, 'team.git');
   const teamClone = path.join(partition, 'team-repo');
@@ -598,7 +616,9 @@ async function installTeam(input: {
     additionalRoles: selection.additionalRoles, projects: selection.projects, excludedSkills: selection.excludedSkills,
     ...tags,
     enabledAgents: tools,
-    recallEnabled: false, contributeHintEnabled: false, mrHintEnabled: false, usageReportEnabled: false, coAuthorEnabled: false, codexTrustEnabled: false,
+    // A workflow clone leaves recall off: it adds files a step did not ask for. A
+    // benchmark arm turns it on because it measures what recall delivers (#1564).
+    recallEnabled: team.recall ?? false, contributeHintEnabled: false, mrHintEnabled: false, usageReportEnabled: false, coAuthorEnabled: false, codexTrustEnabled: false,
   };
 
   const overridden = await assignedOverSelection({ config, selection, revision });

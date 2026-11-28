@@ -64,8 +64,26 @@ describe('resolveCliPath', () => {
   it('uses `where` on Windows and returns a launchable path', () => {
     mockedExecFileSync.mockReturnValue(`${GH_EXE}\r\n`);
     expect(resolveCliPath('gh', 'win32')).toBe(GH_EXE);
-    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['gh'], expect.anything());
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['$PATH:gh'], expect.anything());
   });
+
+  it('searches only PATH on Windows, so a claude.cmd in the working directory is not picked', () => {
+    // `where claude` lists the working directory first; `where $PATH:claude` lists only PATH entries.
+    const installed = 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd';
+    mockedExecFileSync.mockReturnValue(`${installed}\r\n`);
+    expect(resolveCliPath('claude', 'win32')).toBe(installed);
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where', ['$PATH:claude'], expect.anything());
+  });
+
+  it.each(['.:claude', 'C:claude', '$PATH:claude', 'claude*', 'claude?'])(
+    'returns null on Windows without running `where` for the pattern %s',
+    (name) => {
+      mockedExecFileSync.mockReturnValue('C:\\checkout\\claude.cmd\r\n');
+      expect(resolveCliPath(name, 'win32')).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects the MSYS path `which` prints on Windows', () => {
     // The exact string the old `execSync('which gh')` handed to spawnSync.
@@ -77,9 +95,19 @@ describe('resolveCliPath', () => {
     expect(pickWindowsCommand(out)).toBe('C:\\npm\\gh.cmd');
   });
 
-  it('prefers a native .exe over a .cmd or .bat of the same name, as PATHEXT does', () => {
-    expect(pickWindowsCommand('C:\\tools\\claude.cmd\r\nC:\\Program Files\\Claude\\claude.exe\r\n')).toBe('C:\\Program Files\\Claude\\claude.exe');
+  it('keeps PATH directory precedence before executable extension precedence', () => {
+    expect(pickWindowsCommand('C:\\tools\\claude.cmd\r\nC:\\Program Files\\Claude\\claude.exe\r\n')).toBe('C:\\tools\\claude.cmd');
+    expect(pickWindowsCommand('C:\\tools\\claude.bat\nC:\\other\\claude.cmd\n')).toBe('C:\\tools\\claude.bat');
+  });
+
+  it('prefers a native .exe over a .cmd or .bat in the same directory', () => {
     expect(pickWindowsCommand('C:\\tools\\claude.bat\nC:\\tools\\claude.exe\n')).toBe('C:\\tools\\claude.exe');
+    expect(pickWindowsCommand('C:\\TOOLS\\claude.cmd\nC:/tools/claude.exe\n')).toBe('C:/tools/claude.exe');
+  });
+
+  it('resolves a first-directory shim ahead of a later native executable', () => {
+    mockedExecFileSync.mockReturnValue('C:\\first\\gh\nC:\\first\\gh.cmd\nC:\\later\\gh.exe\n');
+    expect(resolveCliPath('gh', 'win32')).toBe('C:\\first\\gh.cmd');
   });
 
   it('trims the `where` lines and matches the extension case-insensitively', () => {

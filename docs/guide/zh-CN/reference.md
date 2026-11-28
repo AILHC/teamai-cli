@@ -19,7 +19,7 @@ team: my-team
 description: 团队 AI 资源仓库
 repo: https://github.com/your-org/your-repo.git
 provider: github
-# language: en                # 可选。en 只用英文。省略或 zh 保持中英双语的 recall 规则、TodoWrite 提示和已合入 MR 提示
+# language: en                # 可选。en 只用英文。省略或 zh 保持中英双语的 recall 规则、TodoWrite 提示和已合入 MR 提示。zh 时，摩擦提醒用中文
 # scope: 若存在则忽略。本机安装位置由 teamai init --scope 决定
 
 reviewers:
@@ -59,6 +59,10 @@ sharing:
         timeout: 5000
         retries: 3
 
+workflows:
+  retention: 14d              # doctor --fix 保留已结算运行所留内容的时长：14d 这样的时长，或 never
+  driver: local                # teamai score、benchmark run 等启动工作流的命令、score --drain 和会话启动所启动的运行使用的驱动：local、none 或驱动名
+
 ```
 
 ### config.yaml（本地配置）
@@ -69,6 +73,7 @@ repo:
   remote: https://github.com/your-org/your-repo.git
 username: your-name
 updatePolicy: auto             # auto / prompt / skip
+updateOtherInstallations: true # 同时更新其他已登记的 npm-global 副本；默认 false
 scope: workspace               # workspace（init 默认）或 user；project 按 workspace 读取
 projectRoot: /path/to/my-workspace
 inheritUserScope: true
@@ -99,7 +104,7 @@ ai:
 4. 团队的 `teamai.yaml`，如果该设置有对应的团队键。
 5. 默认值。
 
-成员设置包括 `ai.tool`、`workflows.*`、`recallEnabled`、`contributeHintEnabled`、`mrHintEnabled`、`coAuthorEnabled`、`usageReportEnabled`、`codexTrustEnabled`、`modelAliases`、`sessions`、`scoring`、`autoCompactTokens` 和 `updatePolicy`。`workflows.tools`、`workflows.allow` 和 `modelAliases` 中的每一项单独计算。`~/.teamai/config.yaml` 中的 `scoring` 只会让会话评判比团队的设置更严格（[已结束的会话](./scorers.md#已结束的会话)）。`updatePolicy` 和 `autoCompactTokens` 作用于整台机器，因此由一个 scope 决定：有 user scope 时由它决定，否则由运行的 scope 决定。其他键都属于某一个安装，不会从本机读取。`~/.teamai/config.yaml` 不是安装时，`doctor` 会列出其中这类键。
+成员设置包括 `ai.tool`、`workflows.*`、`recallEnabled`、`contributeHintEnabled`、`mrHintEnabled`、`coAuthorEnabled`、`usageReportEnabled`、`codexTrustEnabled`、`modelAliases`、`sessions`、`scoring`、`autoCompactTokens`、`updatePolicy` 和 `updateOtherInstallations`。`workflows.tools`、`workflows.allow` 和 `modelAliases` 中的每一项单独计算。`~/.teamai/config.yaml` 中的 `scoring` 只会让会话评判比团队的设置更严格（[已结束的会话](./scorers.md#已结束的会话)）。`updatePolicy`、`updateOtherInstallations` 和 `autoCompactTokens` 作用于整台机器，因此由一个 scope 决定：有 user scope 时由它决定，否则由运行的 scope 决定。其他键都属于某一个安装，不会从本机读取。`~/.teamai/config.yaml` 不是安装时，`doctor` 会列出其中这类键。
 
 | 你想要 | 写入 | 位置 |
 |---|---|---|
@@ -108,6 +113,8 @@ ai:
 | 但某一个 workspace 仍用 Claude | `ai: { tool: claude }` | 该 workspace 的 `~/.teamai/projects/<slug>/config.yaml` |
 | 整个团队开启 recall | `sharing: { recall: { enabled: true } }` | 团队的 `teamai.yaml` |
 | 在任何 workspace 都不评判你手动运行的会话 | `scoring: { sessions: { attended: off } }` | `~/.teamai/config.yaml` |
+| 本机把工作流运行留下的内容保留一周（[运行留下的分支](./workflow.md#运行留下的分支)） | `workflows: { retention: 7d }` | `~/.teamai/config.yaml` |
+| 把 `teamai score`、`teamai benchmark run` 等启动工作流的命令、`teamai score --drain` 和会话启动所启动的运行交给本机不运行的驱动 `acme-sandbox`：每个运行都等待它。`workflow start` 和 `resume` 不读取该设置 | `workflows: { driver: acme-sandbox }` | 团队的 `teamai.yaml` |
 
 `teamai doctor` 会给出它所在 workspace 的配置文件路径。Dashboard 的[成员设置](./dashboard.md#成员设置member-settings)面板会为你选中的 workspace 显示同样的信息。
 
@@ -176,7 +183,7 @@ $ cd ~/work/api && teamai doctor
 
 #### AI 工具（`ai.tool`）
 
-teamai 自身的 AI 调用（enrich、codebase、import、promote、投票评审）使用 teamai 能启动的第一个已安装工具：先是 Claude Code 及其内部版本，然后是 Codex 及其内部版本，再是[工具支持](./tool-support.md)中标记为支持 AI 调用的其他工具。要换用其他工具，指定一个工具 id，例如 `codex`。以下设置中第一个有值的生效：
+teamai 自身的 AI 调用（enrich、codebase、import、promote）使用 teamai 能启动的第一个已安装工具：先是 Claude Code 及其内部版本，然后是 Codex 及其内部版本，再是[工具支持](./tool-support.md)中标记为支持 AI 调用的其他工具。要换用其他工具，指定一个工具 id，例如 `codex`。以下设置中第一个有值的生效：
 
 1. `TEAMAI_AI_TOOL`，作用于单个 shell。
 2. 命令所在的 workspace 或 self 安装的配置 `~/.teamai/projects/<slug>/config.yaml` 中的 `ai.tool`。

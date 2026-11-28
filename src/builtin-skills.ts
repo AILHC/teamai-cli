@@ -404,7 +404,13 @@ export async function skillsGuardBase(scopeRoot: string, skillsDir: string, user
 
     if (entry) {
       const root = await fs.promises.realpath(userRoot);
-      const scope = await fs.promises.realpath(scopeRoot);
+
+      const scope = await fs.promises.realpath(scopeRoot).catch((error: NodeJS.ErrnoException) => {
+        if (errnoCode(error) !== 'ENOENT') throw error;
+
+        return scopeRoot;
+      });
+
       const relative = path.relative(scope, root);
 
       if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return userRoot;

@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DefaultWorkflows } from '../default-workflows.js';
+import { RESOURCE_LAYOUTS, Resources } from '../resources/resolver.js';
 import { knownSecrets } from '../env-resolution.js';
 import { getCurrentVersion } from '../package-info.js';
-import { pinScorers } from '../scorers/cache.js';
 import { AgentSession } from '../session-flow/agent-session.js';
 import { archiveSessions, type ArchiveSessionRef } from '../session-flow/archive.js';
 import { getRepoIdentity } from '../session-flow/sync.js';
@@ -13,17 +13,19 @@ import { gitRoot } from '../utils/branch-worktree.js';
 import { canonicalJson } from '../utils/canonical-json.js';
 import { sanitizeGitUrl } from '../utils/redact.js';
 import { fetchReportsOriginFile, readReportsOriginFile, updateReports, type ReportsChange, type ReportsWriteContext } from '../utils/reports-branch.js';
-import { loadWorkflowBundle, loadWorkflowBundleAt, loadWorkflowTree, type WorkflowBundle } from './cache.js';
+import { folderOf, loadWorkflowBundle, loadWorkflowBundleAt, loadWorkflowTree, type PinnedFolder, type WorkflowBundle } from './cache.js';
+import { WorkflowFolder } from './folder.js';
 import { stepLoops } from './loop.js';
 import { pendingRecords, publishPendingRecords, type RecordDelivery } from './records.js';
 import {
   definitionHash, parseSnapshot, projectRun, snapshotBody, snapshotPath, snapshotText,
   type Handoff, type HandoffOwner, type RunSnapshot, type SnapshotBody, type SnapshotError,
 } from './snapshot.js';
+import { openPrivateStep } from './scope.js';
 import { takeOver, type UnleasedStep } from './step-state.js';
 import { installOwner, isRunId, readRun, updateRun } from './store.js';
 import { workflowRunBy, type RunPublication, type RunState, type RunStatus, type WorkflowDefinition, type WorkflowFailure, type WorkflowSource, type WorkflowStep } from './types.js';
-import { branchName, isIsolated, stepMode, worksInTeam, type LeaseSession, type SessionRef } from './workspace.js';
+import { basePinBranch, branchName, isIsolated, runBranchPrefix, stepMode, worksInTeam, type LeaseSession, type SessionRef } from './workspace.js';
 import { fetchMissingCommits, git, reconcileCopy } from './worktree.js';
 
 /**
@@ -51,7 +53,8 @@ export type HandoffError =
   | { code: 'origin_unavailable'; message: string }
   | { code: 'commit_missing'; branch: string; commit: string; message: string }
   | { code: 'branch_diverged'; branch: string; expected: string; actual: string; message: string }
-  | { code: 'isolated_run'; message: string };
+  | { code: 'isolated_run'; message: string }
+  | { code: 'private_open'; step: string; message: string };
 
 /** Why a handoff did not happen. */
 type Refusal = { ok: false; error: HandoffError };
@@ -120,6 +123,35 @@ function isolatedUnpublishable(runId: string): HandoffError {
 
 function isolatedUnclaimable(runId: string): HandoffError {
   return { code: 'isolated_run', message: `Run ${runId} is isolated: it runs only on the machine that started it, so it cannot be claimed. Continue it here with teamai workflow resume ${runId}, or start a new run on the other machine.` };
+}
+
+function privateUnpublishable(run: RunState): HandoffError | undefined {
+  if (run.definition.private) {
+    return { code: 'isolated_run', message: `Run ${run.id} runs private workflow ${run.definition.name}: it runs only on the machine that started it, so it cannot be published.` };
+  }
+
+  const step = openPrivateStep(run);
+
+  return step === undefined ? undefined : {
+    code: 'private_open',
+    step,
+    message: `Run ${run.id} cannot be published while private step ${step} is open: its work stays on this machine. Finish it with teamai workflow resume ${run.id}, or cancel it with teamai workflow cancel ${run.id} ${step}, then publish again.`,
+  };
+}
+
+function privateUnclaimable(run: RunState): HandoffError | undefined {
+  if (run.definition.private) {
+    return { code: 'isolated_run', message: `Run ${run.id} runs private workflow ${run.definition.name}: it runs only on the machine that started it, so it cannot be claimed. Continue it here with teamai workflow resume ${run.id}.` };
+  }
+
+  const step = openPrivateStep(run);
+
+  // A claim installs the published state over this machine's copy, which drops the open step's work.
+  return step === undefined ? undefined : {
+    code: 'private_open',
+    step,
+    message: `Run ${run.id} cannot be claimed while private step ${step} is open on this machine: the claim would drop its work. Finish it with teamai workflow resume ${run.id}, or cancel it with teamai workflow cancel ${run.id} ${step}, then claim again.`,
+  };
 }
 
 function runUnreadable(runId: string): HandoffError {
@@ -230,6 +262,9 @@ export async function publishRun(
   if (stored === 'corrupt') return refused(runUnreadable(runId));
 
   if (isIsolated(stored)) return refused(isolatedUnpublishable(runId));
+  const unpublishable = privateUnpublishable(stored);
+
+  if (unpublishable) return refused(unpublishable);
 
   if (worksInTeam(stored)) {
     return refused({ code: 'isolated_run', message: `Run ${runId} has a step in the team workspace, whose clone is on this machine only, so it cannot be published. Start the workflow again on the other machine.` });
@@ -257,7 +292,7 @@ export async function publishRun(
     return ok(receipt(runId, 'unchanged', before.value));
   }
 
-  const pinned = await checkOrigin(checkout, stored, { side: 'publish' });
+  const pinned = await checkOrigin(checkout, stored, { side: 'publish', succeeded: stored.status === 'succeeded' });
 
   if (!pinned.ok) return pinned;
 
@@ -426,21 +461,30 @@ function receipt(runId: string, publication: PublishReceipt['publication'], snap
   return answer;
 }
 
+/** Whether a branch on origin at one of `heads` contains `commit`, as far as `checkout` has both. */
+async function heldOnOrigin({ checkout, commit, heads }: { checkout: string; commit: string; heads: Iterable<string> }): Promise<boolean> {
+  for (const head of heads) if ((await git(checkout, ['merge-base', '--is-ancestor', commit, head])).code === 0) return true;
+
+  return false;
+}
+
 /**
  * Checks, with `ls-remote` on the origin of business checkout `checkout`, that every workspace of run `run` is on origin
  * at the commit the run recorded, and that its base is pinned as `teamai/<run>/base`, which a driver's fetch of the run's
- * branches brings in wherever the base came from. A publish pins a missing base; nothing else is pushed or fetched.
+ * branches brings in wherever the base came from. A publish pins a missing base; nothing else is pushed or fetched. A
+ * succeeded run's branch may be missing when its cleanup deleted it, which it does only while a branch that stays holds
+ * its commit: such a branch passes, and a retry brings it back from the run's copies.
  */
 async function checkOrigin(
   checkout: string,
   run: { id: string; base?: { commit: string }; copies?: Record<string, { commit?: string }> },
-  by: { side: 'publish' } | { side: 'claim'; publisher: HandoffOwner },
+  by: { side: 'publish'; succeeded: boolean } | { side: 'claim'; publisher: HandoffOwner },
 ): Promise<Result<void>> {
   const recorded = Object.entries(run.copies ?? {}).flatMap(([branch, copy]) => (copy.commit === undefined ? [] : [{ branch, commit: copy.commit }]));
-  const pin = `teamai/${run.id}/base`;
+  const pin = basePinBranch(run.id);
 
   if (!run.base && recorded.length === 0) return ok(undefined);
-  const listed = await git(checkout, ['ls-remote', '--heads', 'origin', `refs/heads/teamai/${run.id}/*`]);
+  const listed = await git(checkout, ['ls-remote', '--heads', 'origin', `refs/heads/${runBranchPrefix(run.id)}*`]);
 
   if (listed.code !== 0) return refused(originUnavailable(checkout, 'read', listed.stderr));
 
@@ -478,6 +522,8 @@ async function checkOrigin(
           : `Branch ${branch} on the origin of ${checkout} is at ${actual}, and run ${run.id} recorded ${commit} when ${by.publisher.user} last published it. If ${by.publisher.user} continued the run since, ${by.publisher.user} can publish it again: teamai workflow publish ${run.id}. Moving ${branch} on origin back to ${commit} discards the commits on it past ${commit}; teamai does not move it.`,
       });
     }
+
+    if (branch !== pin && by.side === 'publish' && by.succeeded && await heldOnOrigin({ checkout, commit, heads: heads.values() })) continue;
 
     if (branch !== pin || by.side === 'claim') {
       return refused({
@@ -662,6 +708,27 @@ export async function publishRunEnd(config: LocalConfig, runId: string, checkout
   return error.code === 'not_owner' ? claimedElsewhere(runId, error.owner, error.ownedAt) : error;
 }
 
+/**
+ * Offers run `runId` on teamai-reports, published from `checkout`, for a person to claim, as a driver nobody attends
+ * hands over a step only a person can take. Answers why it could not, as a clause.
+ */
+export async function offerToPerson(config: LocalConfig, runId: string, checkout: string): Promise<string | undefined> {
+  const publication = await publishRun(config, runId, { checkout });
+
+  if (!publication.ok) return publication.error.message.replace(/\.$/, '');
+
+  return publication.value.offered ? undefined : 'the checkout it works in has no origin, so teamai-reports cannot say which repository it works in';
+}
+
+/** What a driver says once it offered run `runId` to a person at `steps`, who continues it with `resume`. */
+export function offeredToPerson(runId: string, steps: readonly string[], resume: string): string {
+  const named = steps.map((step) => `"${step}"`).join(', ');
+
+  return steps.length > 1
+    ? `Steps ${named} need a person, so run ${runId} is offered on teamai-reports. A person continues it with: ${resume}`
+    : `Step ${named} needs a person, so run ${runId} is offered on teamai-reports. A person continues it with: ${resume}`;
+}
+
 /** What a claim decided from the snapshot it read; `replaces` is the write a claim lands only over. */
 type ClaimVerdict =
   | { kind: 'owned'; snapshot: RunSnapshot }
@@ -670,6 +737,19 @@ type ClaimVerdict =
 export interface Definitions {
   definition: WorkflowDefinition;
   workflows: Record<string, WorkflowDefinition>;
+  /** The folder `definition` is written as, which this machine keeps a copy of before it runs a step. */
+  folder?: PinnedFolder;
+  /** The folder each of `workflows` written as one is, by the same name. */
+  folders: Record<string, PinnedFolder>;
+}
+
+/** `bundle`'s definitions, with the folders a run of them reads. */
+function definitionsIn(bundle: Pick<WorkflowBundle, 'definition' | 'workflows' | 'folder' | 'folders'>): Definitions {
+  const definitions: Definitions = { definition: bundle.definition, workflows: bundle.workflows, folders: bundle.folders };
+
+  if (bundle.folder) definitions.folder = bundle.folder;
+
+  return definitions;
 }
 
 /**
@@ -680,7 +760,12 @@ export interface Definitions {
 export async function claimRun(config: LocalConfig, runId: string, options: { checkout: string }): Promise<Result<ClaimReceipt>> {
   const stored = isRunId(runId) ? await readRun(config, runId) : 'missing';
 
-  if (stored !== 'missing' && stored !== 'corrupt' && isIsolated(stored)) return refused(isolatedUnclaimable(runId));
+  if (stored !== 'missing' && stored !== 'corrupt') {
+    if (isIsolated(stored)) return refused(isolatedUnclaimable(runId));
+    const unclaimable = privateUnclaimable(stored);
+
+    if (unclaimable) return refused(unclaimable);
+  }
 
   return acquire(config, runId, await publishedRun(config, runId), { take: 'any', checkout: options.checkout });
 }
@@ -721,7 +806,12 @@ export async function resumeRun(config: LocalConfig, runId: string, options: { c
 
   if (stored === 'corrupt') return refused(runUnreadable(runId));
 
-  if (options.claim && stored !== 'missing' && isIsolated(stored)) return refused(isolatedUnclaimable(runId));
+  if (options.claim && stored !== 'missing') {
+    if (isIsolated(stored)) return refused(isolatedUnclaimable(runId));
+    const unclaimable = privateUnclaimable(stored);
+
+    if (unclaimable) return refused(unclaimable);
+  }
 
   if (stored === 'missing' || options.claim) return acquire(config, runId, await publishedRun(config, runId), { take: 'any', checkout: options.checkout });
 
@@ -773,7 +863,7 @@ export function settledSteps({ steps, definition, workflows = {} }: { steps: Rea
  * for good, and always at the top of the run. A step whose place in the definitions is not found counts as one a loop
  * can run again.
  */
-function settledForGood({ definition, workflows }: Definitions, byId: ReadonlyMap<string, { status: string; loopFinal?: boolean }>) {
+function settledForGood({ definition, workflows }: Pick<Definitions, 'definition' | 'workflows'>, byId: ReadonlyMap<string, { status: string; loopFinal?: boolean }>) {
   // A run with a `from` step is isolated, so it never comes here.
   const workflowOf = (step: WorkflowStep) => workflowRunBy({ workflows }, step, '');
   const prefixes = (id: string) => id.split('.').map((_, at, segments) => segments.slice(0, at + 1).join('.'));
@@ -824,10 +914,9 @@ function settledForGood({ definition, workflows }: Definitions, byId: ReadonlyMa
   return (id: string): boolean => done(id);
 }
 
-/** What a run carries: its definitions, the steps it settled for good, and its status. */
-export interface CarriedRun extends Definitions {
+/** What a run carries: its definitions and its status. */
+export interface CarriedRun extends Pick<Definitions, 'definition' | 'workflows'> {
   source: WorkflowSource;
-  settled: string[];
   status: RunStatus;
 }
 
@@ -842,7 +931,7 @@ export async function carriedRun(config: LocalConfig, runId: string, { published
   if (stored === 'corrupt') return refused(runUnreadable(runId));
 
   const local = stored === 'missing' ? undefined
-    : { definition: stored.definition, workflows: stored.workflows ?? {}, source: DefaultWorkflows.sourceOfRun(stored), settled: settledSteps(stored), status: stored.status };
+    : { definition: stored.definition, workflows: stored.workflows ?? {}, source: DefaultWorkflows.sourceOfRun(stored), status: stored.status };
 
   if (local && !claim) return ok(local);
 
@@ -854,7 +943,7 @@ export async function carriedRun(config: LocalConfig, runId: string, { published
   const definitions = await definitionsOf(config, origin.value);
 
   return definitions.ok
-    ? ok({ ...definitions.value, source: DefaultWorkflows.sourceOfRun(origin.value), settled: settledSteps({ ...definitions.value, steps: origin.value.steps }), status: origin.value.status })
+    ? ok({ definition: definitions.value.definition, workflows: definitions.value.workflows, source: DefaultWorkflows.sourceOfRun(origin.value), status: origin.value.status })
     : definitions;
 }
 
@@ -1103,6 +1192,27 @@ function handedOver(snapshot: RunSnapshot, definitions: Definitions): Handover {
 }
 
 /**
+ * Published run `snapshot` as a claim would continue it with `definitions`, every lease released, before it adds what
+ * only the claiming machine knows: its scorers, checkout and publication. `resume --next` judges what an offered run
+ * needs from it without claiming the run.
+ */
+export function handedRun(snapshot: RunSnapshot, definitions: Definitions, handed = handedOver(snapshot, definitions)): RunState {
+  // Every published field comes from the body as it is; only what the snapshot rewrites or leaves out is rebuilt here.
+  const { definitionHash: _hash, copies: _copies, steps: _steps, ...body } = snapshotBody(snapshot);
+  const pinned: Pick<RunState, 'workflows' | 'folder' | 'folders' | 'copies'> = {};
+
+  if (Object.keys(definitions.workflows).length > 0) pinned.workflows = definitions.workflows;
+
+  if (definitions.folder) pinned.folder = definitions.folder.sourceHash;
+
+  if (Object.keys(definitions.folders).length > 0) pinned.folders = Object.fromEntries(Object.entries(definitions.folders).map(([name, folder]) => [name, folder.sourceHash]));
+
+  if (Object.keys(handed.copies).length > 0) pinned.copies = handed.copies;
+
+  return { ...body, id: snapshot.run, definition: definitions.definition, ...pinned, steps: handed.steps, settledAttempts: [] };
+}
+
+/**
  * The definitions run `snapshot` executes, exactly as the machine that ran it had them: this machine's cache when it holds
  * the same ones, else the team commit the run ran at.
  */
@@ -1112,12 +1222,13 @@ export async function definitionsOf(config: LocalConfig, snapshot: RunSnapshot):
 
   // No team commit holds a default: only the default this teamai ships can be the one that ran, whatever the name resolves to here.
   if (snapshot.origin?.source === 'default') {
-    const shipped = DefaultWorkflows.named(snapshot.name);
+    const found = await Resources.resolve(RESOURCE_LAYOUTS.workflows, snapshot.name, { teamai: DefaultWorkflows.layer });
+    const shipped = found.kind === 'resolved' && found.item.layer === 'teamai' ? found.item.shipped : undefined;
     const tree = shipped ? await loadWorkflowTree(config, shipped) : undefined;
 
-    if (shipped && tree && !('failed' in tree) && same({ definition: shipped.definition, workflows: tree.workflows, sourceHash: tree.sourceHash })) {
-      return ok({ definition: shipped.definition, workflows: tree.workflows });
-    }
+    const bundle = shipped && tree && !('failed' in tree) ? { definition: shipped.definition, workflows: tree.workflows, folder: folderOf(shipped), folders: tree.folders, sourceHash: tree.sourceHash } : undefined;
+
+    if (bundle && same(bundle)) return ok(definitionsIn(bundle));
 
     const { teamaiVersion } = snapshot.origin;
 
@@ -1129,7 +1240,7 @@ export async function definitionsOf(config: LocalConfig, snapshot: RunSnapshot):
 
   const cached = await loadWorkflowBundle(config, snapshot.name);
 
-  if (!('failed' in cached) && same(cached)) return ok({ definition: cached.definition, workflows: cached.workflows });
+  if (!('failed' in cached) && same(cached)) return ok(definitionsIn(cached));
   const revision = snapshot.teamRevision;
 
   if (!revision) {
@@ -1157,7 +1268,7 @@ export async function definitionsOf(config: LocalConfig, snapshot: RunSnapshot):
     });
   }
 
-  return ok({ definition: at.definition, workflows: at.workflows });
+  return ok(definitionsIn(at));
 }
 
 /**
@@ -1210,27 +1321,13 @@ async function install(
   handed: Handover,
   secrets: Record<string, string>,
 ): Promise<Result<ClaimReceipt>> {
-  // Every published field comes from the body as it is; only what the snapshot rewrites or leaves out is rebuilt here.
-  const { definitionHash: _hash, copies: _copies, steps: _steps, scorers: publishedScorers, ...body } = snapshotBody(snapshot);
-  // A pinned scorer comes back only when this machine caches the same bytes; otherwise its passes are not scored here (D19).
-  const cached = await pinScorers(config, Object.keys(publishedScorers ?? {}));
-  const scorers = Object.fromEntries(Object.entries(cached).filter(([name, pin]) => publishedScorers?.[name]?.sourceHash === pin.sourceHash));
-
   const publication: RunPublication = { stateRevision: snapshot.stateRevision };
 
   if (Object.values(handed.copies).some((copy) => copy.commit !== undefined)) publication.reconcileCopies = true;
-  const pinned: Pick<RunState, 'workflows' | 'scorers'> = {};
+  const run: RunState = { ...handedRun(snapshot, definitions, handed), checkout, publication };
 
-  if (Object.keys(definitions.workflows).length > 0) pinned.workflows = definitions.workflows;
-
-  if (Object.keys(scorers).length > 0) pinned.scorers = scorers;
-  const copied: Pick<RunState, 'copies'> = {};
-
-  if (Object.keys(handed.copies).length > 0) copied.copies = handed.copies;
-
-  const run: RunState = {
-    ...body, id: runId, definition: definitions.definition, ...pinned, steps: handed.steps, settledAttempts: [], ...copied, checkout, publication,
-  };
+  // The run reads its folders from this machine's data home from here on, as the one that started it did.
+  await Promise.all([...definitions.folder ? [definitions.folder] : [], ...Object.values(definitions.folders)].map((folder) => WorkflowFolder.pin(config, folder)));
 
   const installed = await updateRun(config, runId, secrets, async (local) => {
     if (local !== 'missing' && local.createdAt !== snapshot.createdAt) return { value: refused(mismatch(runId, local, snapshot)) };

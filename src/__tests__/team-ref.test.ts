@@ -130,7 +130,7 @@ describe('team ref scope boundary', () => {
     expect(teamRefBlocker(config({ inheritUserScope: kind === 'inherit' }), kind === 'same-team' ? config({ scope: 'user' }) : null)?.message)
       .toBe('--team-ref pins one workspace, but this team also reaches it through user scope, where every workspace shares one copy. Remove the user-scope install, or turn off inheritUserScope, to pin a workspace.');
   });
-  it('refuses self mode', () => { expect(teamRefBlocker(config({ repo: { localPath: clone, remote: '.', kind: 'self' } }), null)?.message).toBe("--team-ref does not apply in single-repo mode: the project's own commit decides which team assets it has."); });
+  it('refuses self mode', () => { expect(teamRefBlocker(config({ repo: { localPath: clone, remote: '.', kind: 'self' } }), null)?.message).toBe("--team-ref does not apply in self mode: the project's own commit decides which team resources it has."); });
   it('refuses HTTP', () => { expect(teamRefBlocker(config({ repo: { localPath: clone, remote: 'https://example.com', kind: 'http' } }), null)?.message).toBe('--team-ref needs a git team repo. This team is served over HTTP.'); });
 });
 
@@ -476,17 +476,20 @@ it('reports a detached-clone refusal when upgrading a wiki', async () => {
 
 
 it('propagates a detached-clone refusal before a wiki upgrade writes', async () => {
-  const importer = await import('../import-repo.js');
+  const { ImportFromRepo } = await import('../import-from-repo.js');
   const { upgradeCodebaseWiki } = await import('../codebase-upgrade-wiki.js');
   const cwd = path.join(root, 'legacy-upgrade');
   const docs = path.join(cwd, 'docs/team-codebase/repos');
   await fs.mkdir(docs, { recursive: true });
   await fs.writeFile(path.join(docs, 'app.md'), '---\nsource: https://example.com/team/app.git\n---\nLegacy wiki\n');
   const refusal = new gitModule.DetachedTeamRepoError('main');
-  const importSpy = vi.spyOn(importer, 'importFromRepo').mockRejectedValueOnce(refusal);
+  const teamwikiRoot = await import('../utils/teamwiki-root.js');
+  const targetSpy = vi.spyOn(teamwikiRoot, 'resolveTeamwiki').mockResolvedValueOnce({ wikiRoot: path.join(cwd, 'teamwiki') });
+  const importSpy = vi.spyOn(ImportFromRepo, 'start').mockRejectedValueOnce(refusal);
   try {
     await expect(upgradeCodebaseWiki({ cwd })).rejects.toBe(refusal);
   } finally {
     importSpy.mockRestore();
+    targetSpy.mockRestore();
   }
 });

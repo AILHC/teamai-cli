@@ -19,7 +19,7 @@ team: my-team
 description: Team AI resource repo
 repo: https://github.com/your-org/your-repo.git
 provider: github
-# language: en                # optional. en is English only. Omit it, or set zh, and the recall rule, TodoWrite hint, and merged-MR hint stay bilingual
+# language: en                # optional. en is English only. Omit it, or set zh, and the recall rule, TodoWrite hint, and merged-MR hint stay bilingual. zh shows the friction reminder in Chinese
 # scope: ignored if present. teamai init --scope sets the local install
 
 reviewers:
@@ -59,6 +59,10 @@ sharing:
         timeout: 5000
         retries: 3
 
+workflows:
+  retention: 14d              # how long doctor --fix leaves what a settled run left: a duration such as 14d, or never
+  driver: local                # the driver for the runs that teamai score, benchmark run and the other commands that start a workflow, score --drain and a session start begin: local, none, or a driver's name
+
 ```
 
 ### config.yaml (local config)
@@ -69,6 +73,7 @@ repo:
   remote: https://github.com/your-org/your-repo.git
 username: your-name
 updatePolicy: auto             # auto, prompt, or skip
+updateOtherInstallations: true # also update other registered npm-global copies; default false
 scope: workspace               # workspace (default from init) or user; project is read as workspace
 projectRoot: /path/to/my-workspace
 inheritUserScope: true
@@ -99,7 +104,7 @@ A member setting is read in this order. The first level that sets it wins:
 4. The team's `teamai.yaml`, where the setting has a team key.
 5. The default.
 
-The member settings are `ai.tool`, `workflows.*`, `recallEnabled`, `contributeHintEnabled`, `mrHintEnabled`, `coAuthorEnabled`, `usageReportEnabled`, `codexTrustEnabled`, `modelAliases`, `sessions`, `scoring`, `autoCompactTokens` and `updatePolicy`. In `workflows.tools`, `workflows.allow` and `modelAliases`, each entry counts on its own. `scoring` from `~/.teamai/config.yaml` only makes session judging stricter than the team's ([Finished sessions](./scorers.md#finished-sessions)). `updatePolicy` and `autoCompactTokens` act on the whole machine, so one scope decides them: the user scope when there is one, else the scope that runs. Every other key belongs to one install and is never read from the machine. `doctor` names such a key in a `~/.teamai/config.yaml` that holds no install.
+The member settings are `ai.tool`, `workflows.*`, `recallEnabled`, `contributeHintEnabled`, `mrHintEnabled`, `coAuthorEnabled`, `usageReportEnabled`, `codexTrustEnabled`, `modelAliases`, `sessions`, `scoring`, `autoCompactTokens`, `updatePolicy` and `updateOtherInstallations`. In `workflows.tools`, `workflows.allow` and `modelAliases`, each entry counts on its own. `scoring` from `~/.teamai/config.yaml` only makes session judging stricter than the team's ([Finished sessions](./scorers.md#finished-sessions)). `updatePolicy`, `updateOtherInstallations` and `autoCompactTokens` act on the whole machine, so one scope decides them: the user scope when there is one, else the scope that runs. Every other key belongs to one install and is never read from the machine. `doctor` names such a key in a `~/.teamai/config.yaml` that holds no install.
 
 | You want | Write | In |
 |---|---|---|
@@ -108,6 +113,8 @@ The member settings are `ai.tool`, `workflows.*`, `recallEnabled`, `contributeHi
 | Claude in one workspace all the same | `ai: { tool: claude }` | that workspace's `~/.teamai/projects/<slug>/config.yaml` |
 | Recall on for the whole team | `sharing: { recall: { enabled: true } }` | the team's `teamai.yaml` |
 | No judging of the sessions you run by hand, in any workspace | `scoring: { sessions: { attended: off } }` | `~/.teamai/config.yaml` |
+| Keep what workflow runs leave for a week on this machine ([The branches a run leaves](./workflow.md#the-branches-a-run-leaves)) | `workflows: { retention: 7d }` | `~/.teamai/config.yaml` |
+| Leave the runs `teamai score`, `teamai benchmark run` and the other commands that start a workflow, `teamai score --drain` and a session start begin to driver `acme-sandbox`, which this machine does not run: each run waits for it. `workflow start` and `resume` do not read it | `workflows: { driver: acme-sandbox }` | the team's `teamai.yaml` |
 
 `teamai doctor` names the file of the workspace it runs in. The dashboard's [Member settings](./dashboard.md#member-settings) panel shows the same for the workspace you select.
 
@@ -176,7 +183,7 @@ A value of the wrong type in `~/.teamai/config.yaml` is skipped with a warning, 
 
 #### AI tool (`ai.tool`)
 
-teamai's own AI calls (enrich, codebase, import, promote, the votes judge) run on the first installed tool that teamai launches: Claude Code and its internal builds first, then Codex and its internal builds, then the other tools [Tool support](./tool-support.md) marks for AI calls. To use another, name a tool id such as `codex`. The first of these that is set wins:
+teamai's own AI calls (enrich, codebase, import, promote) run on the first installed tool that teamai launches: Claude Code and its internal builds first, then Codex and its internal builds, then the other tools [Tool support](./tool-support.md) marks for AI calls. To use another, name a tool id such as `codex`. The first of these that is set wins:
 
 1. `TEAMAI_AI_TOOL`, for one shell.
 2. `ai.tool` in the config of the workspace or self install the command runs in, `~/.teamai/projects/<slug>/config.yaml`.

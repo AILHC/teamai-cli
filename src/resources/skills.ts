@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { ResourceHandler, type ScanForPushOptions } from './base.js';
 import type { CopyOrigin, PendingPush, ResourceItem, ResourceItemStatus, DeliveryTarget, TeamaiConfig, LocalConfig } from '../types.js';
 import { getPushignorePath, resolveBaseDir, scopedToolPaths, SELF_KNOWLEDGE_SCAN_KEY } from '../types.js';
-import { listDirs, listFilesRecursive, pathExists, copyDir, remove, pruneEmptyDirs, dirContentEqual, dirTeamSubsetEqual, fileContentEqual, fileHash, getDirLatestMtime, readFileSafe, writeFile } from '../utils/fs.js';
+import { isDraft, listDirs, listFilesRecursive, pathExists, copyDir, remove, pruneEmptyDirs, dirContentEqual, dirTeamSubsetEqual, fileContentEqual, fileHash, getDirLatestMtime, readFileSafe, writeFile } from '../utils/fs.js';
 import { log } from '../utils/logger.js';
 import { debugOnce, warnOnce } from '../utils/warn-once.js';
 import { getFileContentWhenAdded, isPastVersionOf, resolveAnchors } from '../utils/git.js';
@@ -82,7 +82,7 @@ export async function findSkillDirectoryBlock(
     const [from, to] = await Promise.all([resolveAnchors(base), resolveAnchors(resolved)]);
 
     // Outside Git (a user-scope home), staying under the base is enough.
-    if (from && from.projectAnchor !== to?.projectAnchor) return { kind: 'link-to-other-repository', link: walked, resolved };
+    if (from && from.repoAnchor !== to?.repoAnchor) return { kind: 'link-to-other-repository', link: walked, resolved };
   }
 
   return null;
@@ -851,7 +851,7 @@ async function removeLeftoverVersionFiles(
   const delivered = ledger?.previous;
 
   if (otherVersions.size === 0 && delivered === undefined) return;
-  const sourceFiles = new Set(await listFilesRecursive(source));
+  const sourceFiles = new Set((await listFilesRecursive(source)).filter((file) => !isDraft(file)));
   let removed = false;
 
   for (const file of await listFilesRecursive(dest)) {
@@ -1320,7 +1320,7 @@ export class SkillsHandler extends ResourceHandler {
             const equal = await dirTeamSubsetEqual(localDirPath, teamDirPath, [CONTRIBUTORS_FILE]);
 
             if (equal) continue; // This tool dir's copy is identical, skip
-            // Single-repo mode: like `.teamai/rules` (see the rules scan), the
+            // Self mode: like `.teamai/rules` (see the rules scan), the
             // active tree's `.teamai/skills` is never refreshed, and a branch
             // behind the default branch holds older copies nobody edited (#823).
             const teamRelDir = path.relative(localConfig.repo.localPath, teamDirPath).split(path.sep).join('/');

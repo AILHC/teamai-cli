@@ -8,18 +8,17 @@ import { z } from 'zod';
 import { resolveCliEntry } from '../../../builtin-hooks.js';
 import type { WorkflowEnv } from '../../../env-resolution.js';
 import { resolveRunMode, type RunMode } from '../../../launch-context.js';
-import { SessionShare } from '../../../session-share.js';
-import { SessionToTask } from '../../../session-to-task.js';
 import type { CommandExit } from '../../../tool-launch/process-stop.js';
 import { isToolId, TOOLS } from '../../../tools.js';
 import type { LocalConfig, TeamaiConfig } from '../../../types.js';
 import type { ToolId } from '../../../tools.js';
 import { agentSessionFromEnv } from '../../../utils/session-id.js';
+import { WorkflowOffers } from '../../../workflow-offers.js';
 import { agentEvidence, isAttemptRunner, type AgentEvidence } from '../../attempt-marker.js';
 import { inProcessClient, invokeDeniedMessage, type ResumeClaim, type WorkflowClient } from '../../protocol.js';
 import type { WorkflowFailure } from '../../types.js';
 import { AttemptIdSchema, RunIdSchema, runsDir, takeRunLock, type AttemptId, type LockTaken, type RunId, type RunLock } from '../../store.js';
-import { canFor, HOST_CHOICES, type HostChoice } from './host-profiles.js';
+import { canFor, HOST_CHOICES, sessionOffers, type HostChoice } from './host-profiles.js';
 import { journalCall } from './journal.js';
 import { describeLiteral, invocationOf, type Invocation } from './literals.js';
 import { askFor, attendedReason, ceilingOf, checkStartAnswers, localPromptTool, localReason, neededAnswers, needsTool, type HitlMode } from './preflight.js';
@@ -32,7 +31,7 @@ import { errorOf, type SkillAnswer, type SkillError } from './turn.js';
 // What the runs offered on teamai-reports are judged by outside this driver, as a resume through it judges them.
 export { canFor } from './host-profiles.js';
 
-export { ceilingOf, isLeft, listOf, localReason, stepNeeds } from './preflight.js';
+export { ceilingOf, isLeft, listOf, localReason, personClauses } from './preflight.js';
 
 /** `tool`: `--tools default=<tool>`, the tool of the calling session, which its host may not name. */
 export type SkillCall =
@@ -463,15 +462,15 @@ const ANSWERABLE_START_REFUSALS: ReadonlySet<string> = new Set(['invalid_inputs'
 
 async function start(call: Extract<SkillCall, { kind: 'describe' | 'start' }>, context: SkillContext): Promise<SkillAnswer> {
   const ceiling = ceilingOf(context.config);
-  const described = await context.client.describe(call.name, { ceiling, can: canFor(undefined), checkout: context.cwd, tool: context.tool });
+  const described = await context.client.describe(call.name, { ceiling, can: { ...canFor(undefined), confined: await sessionOffers(context.tool) }, checkout: context.cwd, tool: context.tool });
 
   if ('error' in described) return { error: { ...described.error, next: null } };
   const { description, judging, undeliverable } = described;
   const local = localReason(description);
   const why = local !== undefined ? { local } : {};
+  const denied = description.invoke === 'deny' && context.evidence.kind !== 'none' ? { denied: invokeDeniedMessage(description.name, context.evidence, { kind: 'start' }) } : {};
 
   if (call.kind === 'describe') {
-    const denied = description.invoke === 'deny' && context.evidence.kind !== 'none' ? { denied: invokeDeniedMessage(description.name, context.evidence, { kind: 'start' }) } : {};
     const attended = attendedReason(description, 'start');
 
     const { row, verdict } = describeRow({
@@ -481,8 +480,7 @@ async function start(call: Extract<SkillCall, { kind: 'describe' | 'start' }>, c
 
     context.trace?.(row);
     const caller = { session: context.session, tool: call.tool ?? context.tool };
-    const [share, task] = await Promise.all([SessionShare.proposals(context.config, description, caller), SessionToTask.proposals(context.config, description, { ...caller, cwd: context.cwd })]);
-    const proposed = { ...share, ...task };
+    const proposed = await WorkflowOffers.proposals(context.config, description, { ...caller, cwd: context.cwd });
 
     return { data: { describe: { workflow: description, judging, ask: askFor(verdict, description, context.invocation, judging, { local: localPromptTool(context), session: call.tool }, proposed) } } };
   }
@@ -490,10 +488,10 @@ async function start(call: Extract<SkillCall, { kind: 'describe' | 'start' }>, c
   const check = checkStartAnswers({ description, answers: call.answers, inputs: call.inputs, ceiling, tool: context.tool });
   const judge = call.answers.judge !== false ? judgedBy(judging) : undefined;
   const attended = context.mode === 'unattended' ? attendedReason(description, 'start') : undefined;
-  const taken = startRow({ name: description.name, check, ...why, attended, prompts: description.facts.prompts.length > 0, judge });
+  const taken = startRow({ name: description.name, check, ...denied, ...why, attended, prompts: description.facts.prompts.length > 0, judge });
   context.trace?.(taken.row);
 
-  if (taken.row === 'R25') return { error: { ...taken.error, next: null } };
+  if ('error' in taken) return { error: { ...taken.error, next: null } };
   const same = describeLiteral(context.invocation, description.name, { tool: call.tool });
 
   if (taken.row !== 'R10') return { error: errorOf({ kind: 'error', refusal: taken.refusal }, { invocation: context.invocation, same, localTool: localPromptTool(context) }) };
@@ -501,7 +499,7 @@ async function start(call: Extract<SkillCall, { kind: 'describe' | 'start' }>, c
 
   const started = await context.client.start(description.name, {
     inputs: call.inputs, checkout: context.cwd, caller: { evidence: context.evidence, confirmed: call.answers.confirmed, mode: context.mode },
-    timeout: call.timeoutMs,
+    timeout: call.timeoutMs, startedBy: 'person',
   });
 
   if ('error' in started) {

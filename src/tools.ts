@@ -1,4 +1,5 @@
 import type { McpFormat } from './resources/mcp-format.js';
+import type { JsonSyntax } from './utils/json.js';
 import type { RuleFormatId } from './resources/rule-format.js';
 import type { SessionPlatform, StoredSessionPlatform } from './session-flow/adapters/platform-facts.js';
 import type { TokenFormatId } from './token-usage/index.js';
@@ -198,6 +199,8 @@ export type AgentsChannels = Scoped<AgentsTarget<HomeRead>, AgentsTarget<HomeRea
 type McpCommon<R> = {
   readonly format: McpFormat;
   readonly key?: readonly [string, ...string[]];
+  /** How the tool parses the file, when it takes more than strict JSON (`parseJsonAs`). */
+  readonly syntax?: JsonSyntax;
   readonly reads: Reads<R>;
   readonly readGates?: readonly ReadGateKind[];
 };
@@ -232,7 +235,14 @@ export type McpChannels = Scoped<McpUser, McpProject> & {
 export type HookFormat = 'claude' | 'cursor' | 'codex' | 'copilot' | 'zcode';
 
 /** teamai's entries in the hook list of the scope's configured hook file (`toolPaths.settings`, Copilot's `toolPaths.hooks`), in `format`. */
-export type HookSettings<R> = { readonly channel: 'settings'; readonly format: HookFormat; readonly reads: Reads<R>; readonly readGates?: readonly ReadGateKind[] };
+export type HookSettings<R> = {
+  readonly channel: 'settings';
+  readonly format: HookFormat;
+  readonly reads: Reads<R>;
+  readonly readGates?: readonly ReadGateKind[];
+  /** How the tool parses the file, when it takes more than strict JSON (`parseJsonAs`). */
+  readonly syntax?: JsonSyntax;
+};
 
 /** A file or directory of teamai's own the tool loads from its home, written by the tool's own adapter. */
 export type HookAdapterId = 'opencode-plugin' | 'pi-extension' | 'omp-extension' | 'hermes-plugin' | 'openclaw-hook' | 'dsh-hooks' | 'kiro-hooks' | 'agy-hooks';
@@ -283,6 +293,44 @@ export type HooksChannels = {
    * which every linked worktree reads (#955), or in HOME behind a `$PWD` gate.
    */
   readonly teamHooks: 'main-checkout' | 'home';
+  /**
+   * The environment variable the tool sets to the project's root when it runs a hook from a project file, if it has
+   * one. A self-mode hook folder's command names the folder through it, so a project file the repository may
+   * commit holds the same command in every worktree (#1787, common rule 10). Without one, the absolute path is written.
+   */
+  readonly projectDirVariable?: string;
+  /**
+   * Whether hook-dispatch needs the CLI bundle in the foreground before the
+   * background child can take this tool's hook: it translates Antigravity CLI's
+   * payload there, and claims each Copilot CLI event among the copies installed.
+   * Every other tool's hook with nothing to print exits before the bundle loads
+   * (#1788). src/hook-fast-path.ts keeps a copy of this list, which
+   * hook-fast-path.test.ts checks against this field.
+   */
+  readonly needsBundle: boolean;
+  /**
+   * The first version of the tool whose command hooks take `"async": true` and are then not waited for, with no
+   * side effect on a hook that prints nothing. Once the installed version reaches it, teamai writes its PostToolUse
+   * built-in that way into the member's own hook file, on macOS and Linux only (`builtinHookForm`). Set on a run of
+   * the real tool, or on its documentation together with its source read at the floor and at a later release; the
+   * comment beside it says which. Absent: the tool has no such option, or neither shows it.
+   */
+  readonly unwaitedSince?: string;
+  /**
+   * Where the version compared with `unwaitedSince` comes from, and means nothing without it. Absent: the tool's
+   * version detector. `codex-builds`: the oldest of the Codex builds that read the member's hook file, a build on PATH
+   * and each desktop app's (`oldestCodexBuildVersion`), since one hook file serves them all.
+   */
+  readonly unwaitedVersionOf?: 'codex-builds';
+  /**
+   * Set when, on POSIX, the tool runs a hook's command string with a POSIX-compatible shell and `-c`, not a login
+   * shell, so a built-in hook in the member's own hook file may start teamai without one and leave the login
+   * environment to the background pass (`builtinHookForm`). Set on a run of the executor for a tool of its own, or,
+   * for a variant, the original it is assumed to behave as, which shows the shell and its flags; source that picks
+   * the shell may extend it to the platforms and versions the run did not cover. The comment beside it says which.
+   * Absent: no run shows it.
+   */
+  readonly loginDeferrable?: true;
 };
 
 /**
@@ -327,19 +375,31 @@ export type ToolFeatures = {
   readonly tokens: Support;
   /** teamai's own AI calls (enrich, codebase, import, maintenance) run on the tool's CLI (`tool-launch/call.ts`). */
   readonly aiBackend: Support;
-  /** The votes judge reads the tool's session replies. */
-  readonly votesJudge: Support;
   /** With the skill driver and no verified judge of the tool here, the tool's session judges the workflow run it drives (#1386). */
   readonly sessionJudge: Support;
   /** The HTTP local agent installs server-pushed hooks for the tool. */
   readonly agentHooks: Support;
 };
 
+/**
+ * How the tool reads the support files a user-scope rule folder names through `${TEAMAI_RULE_DIR}` (#1787), in the
+ * data home: `none`, without a prompt; `grant`, once teamai adds that directory to `setting` in the tool's user
+ * settings; `copy`, not without a prompt, so pull warns once. In a project every tool reads the folder in the worktree,
+ * `.teamai/delivered/rules/`, a `copy` tool by its path from the project root. A tool with no cell has no evidence,
+ * and gets `copy`.
+ */
+export type RuleFolderReach =
+  | { readonly reach: 'none'; readonly evidence: Evidence }
+  | { readonly reach: 'grant'; readonly setting: 'permissions.additionalDirectories'; readonly evidence: Evidence }
+  | { readonly reach: 'copy'; readonly evidence?: Evidence };
+
 export type ToolDescriptor = {
   readonly home: Home;
   readonly skillLoad: SkillLoad;
   readonly skills: SkillReads;
   readonly installedBy?: InstallGate;
+  /** HTTP delivery adds models to this tool's own model settings; it reads them like any member entry. */
+  readonly receivesDeliveredModels?: true;
   /**
    * Where teamai writes the tool's skills follows inputs of each session that
    * nothing records: OpenClaw's workspace follows `OPENCLAW_WORKSPACE_DIR`,
@@ -350,6 +410,8 @@ export type ToolDescriptor = {
    */
   readonly skillsFollowSession?: true;
   readonly rules: RulesChannels;
+  /** How the tool reads a user-scope rule folder's files; absent: `copy`, with no evidence. */
+  readonly ruleFolders?: RuleFolderReach;
   readonly blocks: BlocksChannels;
   readonly agents: AgentsChannels;
   readonly mcp: McpChannels;
@@ -452,6 +514,9 @@ export const TOOLS = {
       user: { channel: 'dir', format: 'verbatim', reads: [{ base: 'home', path: '.claude/rules', evidence: 'verified' }] },
       project: { channel: 'dir', format: 'verbatim', reads: [{ base: 'project', path: '.claude/rules', when: 'workspaceUnder', evidence: 'verified' }] },
     },
+    // Claude Code 2.1.319: `claude -p` reads a file outside the project with no permission denial once its directory
+    // is in `permissions.additionalDirectories` of ~/.claude/settings.json, and is denied the read without it.
+    ruleFolders: { reach: 'grant', setting: 'permissions.additionalDirectories', evidence: 'verified' },
     blocks: {
       user: { channel: 'file', file: { in: 'claudemd' }, reads: [{ base: 'home', path: '.claude/CLAUDE.md', evidence: 'verified' }] },
       // CLAUDE.local.md would stop Claude's native AGENTS.md load (#945).
@@ -477,11 +542,20 @@ export const TOOLS = {
     },
     hooks: {
       user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.claude/settings.json', evidence: 'verified' }], readGates: ['claude-hooks-enabled'] },
+      // No workspace-trust gate: Claude Code 2.1.316 shows its trust dialog before SessionStart and exits on "No",
+      // and `claude -p` runs a project's hooks in an untrusted folder, so no session runs while it skips them.
       self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.claude/settings.json', when: 'workspaceUnder', evidence: 'verified' }, { base: 'project', path: '.claude/settings.local.json', when: 'workspaceUnder', evidence: 'verified' }], readGates: ['claude-hooks-enabled'] },
       subagentStop: true,
       stopReply: true,
       shell: 'system',
       teamHooks: 'main-checkout',
+      projectDirVariable: 'CLAUDE_PROJECT_DIR',
+      needsBundle: false,
+      // `async` on a command hook since 2.1.23; before 2.1.119 an async PostToolUse hook that prints nothing wrote an
+      // empty transcript entry (changelog 2.1.119). Run on 2.1.322, macOS.
+      unwaitedSince: '2.1.119',
+      // `/bin/sh -c`, not a login shell: run on 2.1.322, macOS; Linux `sh -c` as documented.
+      loginDeferrable: true,
     },
     sessions: ['claude-code'],
     launch: 'claude',
@@ -499,7 +573,6 @@ export const TOOLS = {
       stats: '✓v',
       tokens: '✓v',
       aiBackend: '✓v',
-      votesJudge: '✓v',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: '✓v',
     },
@@ -529,7 +602,24 @@ export const TOOLS = {
       user: { format: 'codex', reads: [{ base: 'home', path: '.codex/config.toml', evidence: 'verified' }] },
       project: { judgedTeamaiOnly: true, format: 'codex', reads: [{ base: 'project', path: '.codex/config.toml', when: 'workspaceUnder', evidence: 'verified' }], readGates: ['codex-project-trust'] },
     },
-    hooks: { user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.codex/hooks.json', evidence: 'verified' }] }, self: { channel: 'settings', format: 'codex', reads: [{ base: 'project', path: '.codex/hooks.json', when: 'workspaceUnder', evidence: 'verified' }] }, subagentStop: true, stopReply: false, shell: 'system', teamHooks: 'main-checkout' },
+    hooks: {
+      user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.codex/hooks.json', evidence: 'verified' }] },
+      self: { channel: 'settings', format: 'codex', reads: [{ base: 'project', path: '.codex/hooks.json', when: 'workspaceUnder', evidence: 'verified' }] },
+      subagentStop: true,
+      stopReply: false,
+      shell: 'system',
+      teamHooks: 'main-checkout',
+      needsBundle: false,
+      // `async` on a command handler is documented; the source at 0.148.0 to 0.167.0 runs it in the background
+      // (codex-rs/hooks/src/engine/discovery.rs), and 0.134.0 to 0.147.0 skip such a handler. Run on 0.167.0 for
+      // UserPromptSubmit and SessionStart; PostToolUse not run.
+      unwaitedSince: '0.148.0',
+      unwaitedVersionOf: 'codex-builds',
+      // The account's zsh, bash or sh with `-c`, never `-lc`, and one of those three for any other account shell:
+      // source at 0.134.0 to 0.167.0 (shell_detect.rs, derive_exec_args). Run on 0.167.0, macOS: `/bin/zsh -c`, no
+      // login flag, parent the codex binary. teamai's own entry in this form not run.
+      loginDeferrable: true,
+    },
     sessions: ['codex'],
     launch: 'codex',
     autoCompact: 'codex',
@@ -546,7 +636,6 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: '✓v',
       aiBackend: '✓v',
-      votesJudge: { cell: '✓t', note: '#1374 judges the reply in its Stop payload; not rerun' },
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: { cell: '✓t', note: '#1224 runs the Codex trust pass; not rerun' },
     },
@@ -563,7 +652,17 @@ export const TOOLS = {
     },
     agents: { user: { reads: 'unknown' }, project: { reads: 'unknown' } },
     mcp: UNKNOWN,
-    hooks: { user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.codex-internal/hooks.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'codex', reads: 'unknown' }, subagentStop: true, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: {
+      user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.codex-internal/hooks.json', evidence: 'assumed' }] },
+      self: { channel: 'settings', format: 'codex', reads: 'unknown' },
+      subagentStop: true,
+      stopReply: false,
+      shell: 'system',
+      teamHooks: 'home',
+      needsBundle: false,
+      // Assumed to run a hook as Codex (`codex`) does: not run, no public source.
+      loginDeferrable: true,
+    },
     sessions: ['codex-internal'],
     launch: 'codex',
     autoCompact: 'codex',
@@ -580,7 +679,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '✓t',
       aiBackend: '✓t',
-      votesJudge: '?',
       sessionJudge: '?',
       agentHooks: '?',
     },
@@ -593,7 +691,17 @@ export const TOOLS = {
     blocks: { user: { channel: 'file', file: { in: 'claudemd' }, reads: 'unknown' }, project: { channel: 'file', file: { in: 'claudemd' }, reads: 'unknown' } },
     agents: { user: { reads: 'unknown' }, project: { reads: 'unknown' } },
     mcp: UNKNOWN,
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.claude-internal/settings.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'claude', reads: 'unknown' }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: {
+      user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.claude-internal/settings.json', evidence: 'assumed' }] },
+      self: { channel: 'settings', format: 'claude', reads: 'unknown' },
+      subagentStop: true,
+      stopReply: true,
+      shell: 'system',
+      teamHooks: 'home',
+      needsBundle: false,
+      // Assumed to run a hook as Claude Code (`claude`) does: not run, no public source.
+      loginDeferrable: true,
+    },
     sessions: ['claude-internal'],
     launch: 'claude',
     autoCompact: 'claude',
@@ -610,7 +718,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '✓t',
       aiBackend: '✓t',
-      votesJudge: '?',
       sessionJudge: '?',
       agentHooks: '?',
     },
@@ -626,7 +733,17 @@ export const TOOLS = {
       user: { format: 'claude', reads: 'unknown' },
       project: { judgedTeamaiOnly: false, format: 'claude', writtenBy: 'claude', reads: [{ base: 'project', path: '.mcp.json', when: 'workspaceUnder', evidence: 'assumed' }] },
     },
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.tclaude/settings.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'claude', reads: 'unknown' }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: {
+      user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.tclaude/settings.json', evidence: 'assumed' }] },
+      self: { channel: 'settings', format: 'claude', reads: 'unknown' },
+      subagentStop: true,
+      stopReply: true,
+      shell: 'system',
+      teamHooks: 'home',
+      needsBundle: false,
+      // Assumed to run a hook as Claude Code (`claude`) does: not run, no public source.
+      loginDeferrable: true,
+    },
     sessions: ['tclaude'],
     launch: 'claude',
     autoCompact: 'claude',
@@ -643,7 +760,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '✓t',
       aiBackend: '✓t',
-      votesJudge: '?',
       sessionJudge: '?',
       agentHooks: '?',
     },
@@ -660,7 +776,17 @@ export const TOOLS = {
     },
     agents: { user: { reads: 'unknown' }, project: { reads: 'unknown' } },
     mcp: UNKNOWN,
-    hooks: { user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.tcodex/hooks.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'codex', reads: 'unknown' }, subagentStop: true, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: {
+      user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.tcodex/hooks.json', evidence: 'assumed' }] },
+      self: { channel: 'settings', format: 'codex', reads: 'unknown' },
+      subagentStop: true,
+      stopReply: false,
+      shell: 'system',
+      teamHooks: 'home',
+      needsBundle: false,
+      // Assumed to run a hook as Codex (`codex`) does: not run, no public source.
+      loginDeferrable: true,
+    },
     sessions: ['tcodex'],
     launch: 'codex',
     autoCompact: 'codex',
@@ -677,7 +803,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '✓t',
       aiBackend: '✓t',
-      votesJudge: '?',
       sessionJudge: '?',
       agentHooks: '?',
     },
@@ -708,12 +833,14 @@ export const TOOLS = {
       user: { reads: [{ base: 'home', path: '.cursor/agents', evidence: 'source' }] },
       project: { reads: [{ base: 'project', path: '.cursor/agents', when: 'workspaceUnder', evidence: 'verified' }] },
     },
+    // cursor-agent 2026.10.21 (run) lists the servers of an mcp.json with comments and trailing commas.
     mcp: {
-      user: { format: 'cursor', reads: [{ base: 'home', path: '.cursor/mcp.json', evidence: 'source' }] },
+      user: { format: 'cursor', syntax: 'jsonc', reads: [{ base: 'home', path: '.cursor/mcp.json', evidence: 'source' }] },
       // The Cursor CLI (2026.10.21, verified) loads a project server only once it is approved; the IDE's approvals are not traced.
-      project: { judgedTeamaiOnly: true, format: 'cursor', reads: [{ base: 'project', path: '.cursor/mcp.json', when: 'workspaceUnder', evidence: 'source' }], readGates: ['cursor-mcp-approval'] },
+      project: { judgedTeamaiOnly: true, format: 'cursor', syntax: 'jsonc', reads: [{ base: 'project', path: '.cursor/mcp.json', when: 'workspaceUnder', evidence: 'source' }], readGates: ['cursor-mcp-approval'] },
     },
-    hooks: { user: { channel: 'settings', format: 'cursor', reads: [{ base: 'home', path: '.cursor/hooks.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'cursor', reads: [{ base: 'project', path: '.cursor/hooks.json', when: 'workspaceUnder', evidence: 'source' }] }, subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    // cursor-agent 2026.10.21 parses hooks.json with `parseJSONC`: comments stripped, then JSON.parse, so no trailing commas.
+    hooks: { user: { channel: 'settings', format: 'cursor', syntax: 'json-comments', reads: [{ base: 'home', path: '.cursor/hooks.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'cursor', syntax: 'json-comments', reads: [{ base: 'project', path: '.cursor/hooks.json', when: 'workspaceUnder', evidence: 'source' }] }, subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: ['cursor'],
     launch: 'cursor',
     autoCompact: 'none',
@@ -730,7 +857,6 @@ export const TOOLS = {
       stats: { cell: '✓v', note: 'Cursor IDE: ✓t' },
       tokens: { cell: '+d', note: 'usage is in the Cursor account dashboard only' },
       aiBackend: '✓d',
-      votesJudge: '+s',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: { cell: '+t', note: 'teamai refuses agent hooks in the Cursor hook format' },
     },
@@ -775,8 +901,9 @@ export const TOOLS = {
       stopReply: true,
       shell: 'system',
       teamHooks: 'home',
+      needsBundle: true,
     },
-    sessions: 'none',
+    sessions: ['copilot'],
     launch: 'copilot',
     autoCompact: 'none',
     skillAllowedTools: false,
@@ -792,12 +919,13 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: { cell: '✓t', note: 'one request per model from the session.shutdown totals, priced without long-prompt rates; not run' },
       aiBackend: '✓d',
-      votesJudge: '?',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: '—t',
     },
   },
   joycode: {
+    // JoyCode Desktop 0.6.0's dist/main.js resolves JOYCODE_HOME (default ~/.joycode) and passes it on as CODEX_HOME (#1572).
+    // The JoyCode 3.8.71 IDE extension never reads it and keeps everything under os.homedir()/.joycode.
     home: { dir: '.joycode', moves: { by: [{ kind: 'env', name: 'JOYCODE_HOME', evidence: 'source' }] } },
     skillLoad: { calls: [] },
     skills: UNKNOWN_READS,
@@ -816,7 +944,7 @@ export const TOOLS = {
     },
     mcp: NONE,
     // ~/.joycode/hooks.json and <project>/.joycode/hooks.json take Claude-shaped hooks (command type, timeout in seconds).
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.joycode/hooks.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.joycode/hooks.json', when: 'workspaceUnder', evidence: 'source' }] }, subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.joycode/hooks.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.joycode/hooks.json', when: 'workspaceUnder', evidence: 'source' }] }, subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: ['joycode'],
     launch: 'none',
     autoCompact: 'none',
@@ -833,7 +961,6 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: '✓t',
       aiBackend: '?',
-      votesJudge: '?',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: '?',
     },
@@ -855,12 +982,13 @@ export const TOOLS = {
       user: { reads: [{ base: 'home', path: '.qoder/agents', evidence: 'source' }] },
       project: { reads: [{ base: 'project', path: '.qoder/agents', when: 'workspaceUnder', evidence: 'source' }] },
     },
+    // qodercli 1.1.81 reads settings.json as JSON.parse(stripJsonComments(text)): comments, no trailing commas.
     mcp: {
-      user: { format: 'claude', reads: [{ base: 'home', path: '.qoder/settings.json', evidence: 'source' }] },
-      project: { judgedTeamaiOnly: false, format: 'claude', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'workspaceUnder', evidence: 'source' }], readGates: ['qoder-folder-trust', 'qoder-mcp-approval'] },
+      user: { format: 'claude', syntax: 'json-comments', reads: [{ base: 'home', path: '.qoder/settings.json', evidence: 'source' }] },
+      project: { judgedTeamaiOnly: false, format: 'claude', syntax: 'json-comments', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'workspaceUnder', evidence: 'source' }], readGates: ['qoder-folder-trust', 'qoder-mcp-approval'] },
     },
     // qodercli 1.1.81 loads project, then project-local (settings.local.json), then user hooks; both project files wait on folder trust.
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.qoder/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.qoder/settings.local.json', when: 'cwdOnly', evidence: 'source' }], readGates: ['qoder-folder-trust'] }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'claude', syntax: 'json-comments', reads: [{ base: 'home', path: '.qoder/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', syntax: 'json-comments', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.qoder/settings.local.json', when: 'cwdOnly', evidence: 'source' }], readGates: ['qoder-folder-trust'] }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Qoder CLI 1.1.78: <id>.jsonl under <QODER_CONFIG_DIR or QODER_CLI_HOME/.qoder or ~/.qoder>/projects/<cwd>.
     sessions: ['qoder'],
     launch: 'qoder',
@@ -878,7 +1006,6 @@ export const TOOLS = {
       stats: '✓s',
       tokens: { cell: '◐t', note: 'Qoder bills credits and can write zero token counts' },
       aiBackend: '✓d',
-      votesJudge: '?',
       sessionJudge: { cell: '✓s', note: 'Claude Code-style subagents, transcripts under <id>/subagents/ (qodercli 1.1.78); not run' },
       agentHooks: '✓s',
     },
@@ -904,7 +1031,7 @@ export const TOOLS = {
       user: { format: 'claude', reads: [{ base: 'home', path: '.qoder-cn/settings.json', evidence: 'source' }] },
       project: { judgedTeamaiOnly: false, format: 'claude', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'workspaceUnder', evidence: 'assumed' }] },
     },
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.qoder-cn/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.qoder/settings.local.json', when: 'cwdOnly', evidence: 'assumed' }] }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.qoder-cn/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.qoder/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.qoder/settings.local.json', when: 'cwdOnly', evidence: 'assumed' }] }, subagentStop: true, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Qoder CN: the same layout under ~/.qoder-cn, moved by QODERCN_CONFIG_DIR.
     sessions: ['qoder-cn'],
     launch: 'none',
@@ -922,7 +1049,6 @@ export const TOOLS = {
       stats: '✓s',
       tokens: { cell: '◐t', note: 'Qoder bills credits and can write zero token counts' },
       aiBackend: '?',
-      votesJudge: '?',
       sessionJudge: { cell: '✓s', note: 'Claude Code-style subagents, transcripts under <id>/subagents/ (qodercli 1.1.78); not run' },
       agentHooks: { cell: '✓t', note: '#1224 writes ~/.qoder-cn/settings.json; not rerun' },
     },
@@ -948,7 +1074,7 @@ export const TOOLS = {
       project: { judgedTeamaiOnly: true, format: 'claude', reads: [{ base: 'project', path: '.kiro/settings/mcp.json', when: 'workspaceUnder', evidence: 'docs' }] },
     },
     // Kiro CLI V3 loads every hook file in ~/.kiro/hooks, whatever agent runs (#1341).
-    hooks: { user: { channel: 'adapter', adapter: 'kiro-hooks', evidence: 'docs' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'adapter', adapter: 'kiro-hooks', evidence: 'docs' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Kiro CLI docs: sessions under ~/.kiro, moved by KIRO_HOME.
     sessions: 'none',
     launch: 'kiro',
@@ -966,7 +1092,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '?',
       aiBackend: '✓d',
-      votesJudge: '?',
       sessionJudge: { cell: '✓d', note: 'a subagent works in its own context window, without the conversation; not run' },
       agentHooks: { cell: '✓d', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; Kiro\'s hook docs' },
     },
@@ -995,7 +1120,7 @@ export const TOOLS = {
       user: 'none',
       project: { judgedTeamaiOnly: true, format: 'claude', reads: [{ base: 'project', path: '.trae/mcp.json', when: 'workspaceUnder', evidence: 'docs' }] },
     },
-    hooks: { user: 'unknown', self: 'unknown', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: 'unknown', self: 'unknown', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Trae docs: chat history in the IDE's ModularData database, which no variable moves.
     sessions: 'none',
     launch: 'none',
@@ -1013,7 +1138,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '?',
       aiBackend: '?',
-      votesJudge: '?',
       sessionJudge: { cell: '✓s', note: 'the Task tool starts a fresh subagent; no session variable, so the session names its tool with --tools; not run' },
       agentHooks: '?',
     },
@@ -1040,7 +1164,7 @@ export const TOOLS = {
       user: 'none',
       project: { judgedTeamaiOnly: true, format: 'claude', reads: [{ base: 'project', path: '.trae/mcp.json', when: 'workspaceUnder', evidence: 'docs' }] },
     },
-    hooks: { user: 'unknown', self: 'unknown', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: 'unknown', self: 'unknown', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Trae CN docs: the same database under Trae CN's application data.
     sessions: 'none',
     launch: 'none',
@@ -1058,7 +1182,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '?',
       aiBackend: '?',
-      votesJudge: '?',
       sessionJudge: { cell: '✓s', note: 'the Task tool starts a fresh subagent; no session variable, so the session names its tool with --tools; not run' },
       agentHooks: '?',
     },
@@ -1086,7 +1209,7 @@ export const TOOLS = {
       project: { judgedTeamaiOnly: true, format: 'claude', key: ['mcp', 'servers'], reads: [{ base: 'project', path: '.zcode/config.json', when: 'workspaceUnder', evidence: 'source' }] },
       retired: { user: ['.agents/mcp.json'] },
     },
-    hooks: { user: { channel: 'settings', format: 'zcode', reads: [{ base: 'home', path: '.zcode/cli/config.json', evidence: 'source' }] }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'zcode', reads: [{ base: 'home', path: '.zcode/cli/config.json', evidence: 'source' }] }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: 'none',
     launch: 'none',
     autoCompact: 'none',
@@ -1103,7 +1226,6 @@ export const TOOLS = {
       stats: '✓s',
       tokens: '?',
       aiBackend: '+s',
-      votesJudge: { cell: '✓t', note: '#1374 judges the reply in its Stop payload; not rerun' },
       sessionJudge: { cell: '✓d', note: 'the built-in general-purpose subagent works in its own context; not run' },
       agentHooks: { cell: '+t', note: 'refused until teamai writes the hooks.events shape (#1224)' },
     },
@@ -1136,7 +1258,7 @@ export const TOOLS = {
       user: { format: 'claude', reads: [{ base: 'home', path: '.omp/agent/mcp.json', evidence: 'verified' }] },
       project: { judgedTeamaiOnly: true, format: 'claude', reads: [{ base: 'project', path: '.omp/mcp.json', when: 'cwdOnly', evidence: 'verified' }] },
     },
-    hooks: { user: { channel: 'adapter', adapter: 'omp-extension', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'adapter', adapter: 'omp-extension', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Oh My Pi 18.12.6: Pi v3 JSONL with a leading title record under the resolved profile agent root.
     sessions: ['omp'],
     launch: 'omp',
@@ -1154,7 +1276,6 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: '✓t',
       aiBackend: '✓d',
-      votesJudge: '?',
       sessionJudge: { cell: '✓s', note: 'the task tool starts each child as a new agent session (omp 18.12.6); not run' },
       agentHooks: { cell: '✓s', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; OMP\'s extension source' },
     },
@@ -1181,7 +1302,7 @@ export const TOOLS = {
       user: { format: 'pi', reads: [{ base: 'home', path: '.pi/agent/mcp.json', evidence: 'verified' }] },
       project: { judgedTeamaiOnly: true, format: 'pi', reads: [{ base: 'project', path: '.pi/mcp.json', when: 'cwdOnly', evidence: 'verified' }], readGates: ['pi-project-trust'] },
     },
-    hooks: { user: { channel: 'adapter', adapter: 'pi-extension', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'adapter', adapter: 'pi-extension', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     // Pi 1.4.0: v3 JSONL under --session-dir > PI_CODING_AGENT_SESSION_DIR > the sessionDir setting > PI_CODING_AGENT_DIR/sessions.
     sessions: ['pi'],
     launch: 'pi',
@@ -1199,8 +1320,7 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: '✓t',
       aiBackend: '✓s',
-      votesJudge: '?',
-      sessionJudge: { cell: '◐s', note: 'bare Pi starts no subagent, so its session answers h4 and does not judge; the subagent example extension adds one (since 0.24.0); not run' },
+      sessionJudge: { cell: '◐s', note: 'bare Pi starts no subagent, so its session answers h4 and teamai judges the run in the background through pi at best-effort; the subagent example extension adds one (since 0.24.0); not run' },
       agentHooks: { cell: '✓s', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; Pi\'s extension source' },
     },
   },
@@ -1236,14 +1356,17 @@ export const TOOLS = {
       user: { reads: [{ base: 'home', path: '.codebuddy/agents', evidence: 'source' }] },
       project: { reads: [{ base: 'project', path: '.codebuddy/agents', when: 'cwdOnly', evidence: 'source' }] },
     },
+    // CodeBuddy Code 2.179.1 reads its settings and MCP files with jsonc-parser, `allowTrailingComma: true`; models.json strictly.
     mcp: {
       user: {
         format: 'buddy',
+        syntax: 'jsonc',
         reads: [{ base: 'home', firstOf: ['.codebuddy/.mcp.json', '.codebuddy/mcp.json', { in: 'codebuddy-config-dir', path: '.codebuddy.json' }], evidence: 'source' }],
       },
       project: {
         judgedTeamaiOnly: false,
         format: 'buddy',
+        syntax: 'jsonc',
         localScope: { file: { in: 'codebuddy-config-dir', path: '.codebuddy.json' }, key: 'realpath' },
         reads: [{ base: 'project', firstOf: ['.mcp.json', 'mcp.json'], when: 'cwdOnly', evidence: 'source' }],
         // CodeBuddy Code 2.179.1 starts a .mcp.json server only once it is approved, in `codebuddy -p` too.
@@ -1251,7 +1374,7 @@ export const TOOLS = {
       },
     },
     // CodeBuddy Code 2.179.1 (`-p`) runs the hooks of the project's settings.json and settings.local.json, merged.
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.codebuddy/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', reads: [{ base: 'project', path: '.codebuddy/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.codebuddy/settings.local.json', when: 'cwdOnly', evidence: 'verified' }] }, subagentStop: true, stopReply: false, shell: 'bundled', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'claude', syntax: 'jsonc', reads: [{ base: 'home', path: '.codebuddy/settings.json', evidence: 'source' }] }, self: { channel: 'settings', format: 'claude', syntax: 'jsonc', reads: [{ base: 'project', path: '.codebuddy/settings.json', when: 'cwdOnly', evidence: 'source' }, { base: 'project', path: '.codebuddy/settings.local.json', when: 'cwdOnly', evidence: 'verified' }] }, subagentStop: true, stopReply: false, shell: 'bundled', teamHooks: 'home', needsBundle: false },
     sessions: ['codebuddy'],
     launch: 'codebuddy',
     autoCompact: 'buddy',
@@ -1268,7 +1391,6 @@ export const TOOLS = {
       stats: '✓v',
       tokens: '✓t',
       aiBackend: '✓d',
-      votesJudge: '+v',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: '✓s',
     },
@@ -1276,6 +1398,7 @@ export const TOOLS = {
   // Hermes (`skill_view`) and OpenClaw (`skills_read`) have skill tools, but teamai installs no post-tool-use hook for them yet.
   // OpenClaw's skills sit in its workspace.
   openclaw: {
+    receivesDeliveredModels: true,
     home: {
       dir: '.openclaw',
       // docs.openclaw.ai/help/environment; OPENCLAW_STATE_DIR and OPENCLAW_PROFILE also in src/config/paths.ts at 884a96d1.
@@ -1292,8 +1415,13 @@ export const TOOLS = {
       retired: { project: ['.openclaw/workspace/AGENTS.md'] },
     },
     agents: NONE,
-    mcp: NONE,
-    hooks: { user: { channel: 'adapter', adapter: 'openclaw-hook', evidence: 'verified', readGates: ['openclaw-hooks-enabled', 'openclaw-plugins-enabled'] }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    // MCP servers are `mcp.servers` entries of openclaw.json (JSON5). Only its
+    // user config is proven; OpenClaw reads no project openclaw.json.
+    mcp: {
+      user: { format: 'openclaw', key: ['mcp', 'servers'], syntax: 'json5', reads: [{ base: 'home', path: '.openclaw/openclaw.json', evidence: 'docs' }] },
+      project: 'none',
+    },
+    hooks: { user: { channel: 'adapter', adapter: 'openclaw-hook', evidence: 'verified', readGates: ['openclaw-hooks-enabled', 'openclaw-plugins-enabled'] }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     // OpenClaw 2026.10: rows in ~/.openclaw/agents/<id>/agent/openclaw-agent.sqlite, moved by OPENCLAW_STATE_DIR.
     sessions: 'none',
     launch: 'openclaw',
@@ -1311,7 +1439,6 @@ export const TOOLS = {
       stats: '+s',
       tokens: { cell: '+s', note: 'no Stop hook reaches the dashboard' },
       aiBackend: '✓d',
-      votesJudge: '—t',
       sessionJudge: { cell: '◐s', note: 'sessions_spawn with isolated context, in the coding and messaging tool profiles; a tool policy can remove it; not run' },
       agentHooks: { cell: '✓s', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; OpenClaw\'s plugin source' },
     },
@@ -1319,6 +1446,7 @@ export const TOOLS = {
   // hermes_constants.py and hermes_cli/main.py at 68134629 (the same rules at 7e9eb8d9). Hermes reads its home in either scope.
   // Out of teamai's sight: another process's -p/--profile flag, and the supervised, desktop SSH and s6 gateway starts that skip active_profile.
   hermes: {
+    receivesDeliveredModels: true,
     home: { dir: '.hermes', moves: { by: [{ kind: 'hermes-home', evidence: 'source' }] } },
     skillLoad: 'unknown',
     skills: {
@@ -1333,9 +1461,14 @@ export const TOOLS = {
       retired: { user: ['AGENTS.md'], project: ['AGENTS.md'] },
     },
     agents: NONE,
-    mcp: NONE,
-    hooks: { user: { channel: 'adapter', adapter: 'hermes-plugin', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
-    sessions: 'none',
+    // MCP servers live in `mcp_servers` of the profile's config.yaml. The home
+    // move resolves the active profile; no project channel is proven.
+    mcp: {
+      user: { format: 'hermes', reads: [{ base: 'home', path: '.hermes/config.yaml', evidence: 'docs' }] },
+      project: 'none',
+    },
+    hooks: { user: { channel: 'adapter', adapter: 'hermes-plugin', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
+    sessions: ['hermes'],
     launch: 'hermes',
     autoCompact: 'none',
     skillAllowedTools: false,
@@ -1351,12 +1484,12 @@ export const TOOLS = {
       stats: '+s',
       tokens: { cell: '+s', note: 'no Stop hook reaches the dashboard' },
       aiBackend: '✓s',
-      votesJudge: '—t',
       sessionJudge: { cell: '✓s', note: 'delegate_task starts a child agent with a fresh conversation; not run' },
       agentHooks: { cell: '✓s', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; Hermes\'s shell-hook source' },
     },
   },
   dsh: {
+    receivesDeliveredModels: true,
     home: { dir: '.dsh', moves: { by: [{ kind: 'env', name: 'DSH_HOME', evidence: 'source' }] } },
     skillLoad: { calls: [{ name: 'skill', evidence: 'verified' }] },
     skills: { user: [{ base: 'home', path: '.dsh/skills', evidence: 'verified' }], project: 'unknown' },
@@ -1369,8 +1502,13 @@ export const TOOLS = {
       project: { channel: 'session-hook', probe: 'dsh-session-start', evidence: 'source' },
     },
     agents: NONE,
-    mcp: NONE,
-    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    // MCP servers are mcp-client plugin instances in the home patch DSH applies
+    // on every boot. Only the user channel is proven.
+    mcp: {
+      user: { format: 'dsh', reads: [{ base: 'home', path: '.dsh/cordis.patch.yml', evidence: 'source' }] },
+      project: 'none',
+    },
+    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: 'none',
     launch: 'none',
     autoCompact: 'dsh',
@@ -1387,32 +1525,41 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: { cell: '+s', note: 'zstd session files need a newer Node than 20' },
       aiBackend: '+s',
-      votesJudge: '?',
       sessionJudge: { cell: '◐s', note: 'the subagent tool with the fresh spawn backend, not fork; the minimal preset leaves it out; not run' },
       agentHooks: '—t',
     },
   },
   // CodeBuddy engine 2.168.0; the WorkBuddy launcher's binding of ~/.workbuddy is not certified.
+  // WorkBuddy and WorkBuddy AI keep separate data roots — `.workbuddy/` and
+  // `.workbuddy-ai/` — as two products rather than two generations of one, and
+  // either can outlive the other. The one whose `last-launch.json` is newer is
+  // the live one, and every user-scope path below hangs off it (#1273).
   workbuddy: {
     home: { dir: '.workbuddy' },
     installedBy: 'own-root',
     skillLoad: { calls: [{ name: 'Skill', evidence: 'source' }, { name: 'skill', evidence: 'assumed' }] },
     skills: UNKNOWN_READS,
+    // The engine resolves user rules as `<configDir>/rules` (`loadProjectRules`
+    // passes no explicit dir, so it falls to the app's config dir) and only
+    // reaches for `.codebuddy/rules` in a project.
     rules: {
-      user: { channel: 'dir', format: 'codebuddy', reads: [{ base: 'home', path: '.workbuddy/rules', evidence: 'assumed' }] },
+      user: { channel: 'dir', format: 'codebuddy', reads: [{ base: 'home', path: '.workbuddy/rules', evidence: 'source' }] },
       project: { channel: 'dir', format: 'codebuddy', reads: 'unknown' },
     },
     blocks: {
       user: {
         channel: 'file', file: { in: 'rules-dir', name: 'teamai-context.md', owned: true, header: 'always-apply' },
-        reads: [{ base: 'home', path: '.workbuddy/rules', evidence: 'assumed' }],
+        reads: [{ base: 'home', path: '.workbuddy/rules', evidence: 'source' }],
       },
       // CodeBuddy's engine reads the project's .codebuddy/rules, so WorkBuddy shares CodeBuddy's copy there.
       project: { channel: 'file', file: { in: 'rules-dir', name: 'teamai-context.md', dir: '.codebuddy/rules', owned: true, header: 'always-apply' }, reads: 'unknown' },
       retired: { user: ['AGENTS.md'], project: ['AGENTS.md'] },
     },
     agents: {
-      user: { reads: [{ base: 'home', path: '.workbuddy/agents', evidence: 'assumed' }] },
+      user: { reads: [{ base: 'home', path: '.workbuddy/agents', evidence: 'source' }] },
+      // The engine's project agents live under `<cwd>/.codebuddy/agents`, but
+      // that loader has no call site in the build, so `.workbuddy/agents` stays
+      // as reported rather than as guessed-at (#1273).
       project: { reads: [{ base: 'project', path: '.workbuddy/agents', when: 'cwdOnly', evidence: 'assumed' }] },
     },
     mcp: {
@@ -1428,7 +1575,7 @@ export const TOOLS = {
       },
       retired: { project: ['.workbuddy/mcp.json'] },
     },
-    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.workbuddy/settings.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'claude', reads: 'unknown' }, subagentStop: false, stopReply: false, shell: 'bundled', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'claude', reads: [{ base: 'home', path: '.workbuddy/settings.json', evidence: 'assumed' }] }, self: { channel: 'settings', format: 'claude', reads: 'unknown' }, subagentStop: false, stopReply: false, shell: 'bundled', teamHooks: 'home', needsBundle: false },
     sessions: ['workbuddy'],
     launch: 'codebuddy',
     autoCompact: 'buddy',
@@ -1445,7 +1592,6 @@ export const TOOLS = {
       stats: '?',
       tokens: '✓t',
       aiBackend: '✓t',
-      votesJudge: '?',
       sessionJudge: { cell: '✓t', note: 'CodeBuddy\'s engine, whose session judges its skill-driven run; not run' },
       agentHooks: '?',
     },
@@ -1490,18 +1636,19 @@ export const TOOLS = {
       user: { reads: [{ base: 'home', path: '.config/opencode/agents', evidence: 'verified' }] },
       project: { reads: [{ base: 'project', path: '.opencode/agents', when: 'workspaceUnder', evidence: 'verified' }] },
     },
+    // OpenCode 2.1.2 parses opencode.json with jsonc-parser, `allowTrailingComma: true` (packages/core/src/config.ts#L110-L121).
     mcp: {
-      user: { format: 'opencode', reads: [{ base: 'home', path: '.config/opencode/opencode.json', evidence: 'verified' }] },
+      user: { format: 'opencode', syntax: 'jsonc', reads: [{ base: 'home', path: '.config/opencode/opencode.json', evidence: 'verified' }] },
       project: {
         judgedTeamaiOnly: true,
-        format: 'opencode', alternate: { path: '.opencode/teamai-mcp.json', when: 'opencode-v2-plugin' },
+        format: 'opencode', syntax: 'jsonc', alternate: { path: '.opencode/teamai-mcp.json', when: 'opencode-v2-plugin' },
         reads: [
           { base: 'project', path: 'opencode.json', when: 'workspaceUnder', evidence: 'verified' },
           { base: 'project', path: '.opencode/teamai-mcp.json', when: 'workspaceUnder', evidence: 'verified' },
         ],
       },
     },
-    hooks: { user: { channel: 'adapter', adapter: 'opencode-plugin', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'adapter', adapter: 'opencode-plugin', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: ['opencode'],
     launch: 'opencode',
     autoCompact: 'none',
@@ -1518,7 +1665,6 @@ export const TOOLS = {
       stats: { cell: '✓t', note: 'A1 (#1245) records its skill loads; not rerun' },
       tokens: '✓v',
       aiBackend: '✓v',
-      votesJudge: '?',
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: { cell: '✓v', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; OpenCode 1.18.23 ran a team hook through it' },
     },
@@ -1554,7 +1700,7 @@ export const TOOLS = {
       project: { judgedTeamaiOnly: true, format: 'muse', writtenBy: 'claude', reads: [{ base: 'project', path: '.mcp.json', when: 'workspaceUnder', evidence: 'source' }], readGates: ['muse-workspace-trust'] },
     },
     // Muse takes Codex's hook shape: it drops a group carrying any key but `matcher` and `hooks`, so Claude's described groups never reach it.
-    hooks: { user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.config/muse/settings.json', evidence: 'verified' }] }, self: { channel: 'settings', format: 'codex', reads: [{ base: 'project', path: '.muse/hooks.json', when: 'workspaceUnder', evidence: 'verified' }], readGates: ['muse-workspace-trust'] }, subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'settings', format: 'codex', reads: [{ base: 'home', path: '.config/muse/settings.json', evidence: 'verified' }] }, self: { channel: 'settings', format: 'codex', reads: [{ base: 'project', path: '.muse/hooks.json', when: 'workspaceUnder', evidence: 'verified' }], readGates: ['muse-workspace-trust'] }, subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: false },
     // muse-bin 1.4.14: sessions under $XDG_DATA_HOME/muse/sessions, ~/.local/share when unset.
     sessions: ['muse'],
     launch: 'muse',
@@ -1572,7 +1718,6 @@ export const TOOLS = {
       stats: '✓v',
       tokens: '✓t',
       aiBackend: '✓v',
-      votesJudge: { cell: '✓t', note: '#1374 judges the reply in its Stop payload; not rerun' },
       sessionJudge: { cell: '✓t', note: '#1386 the session judges its skill-driven run; not rerun' },
       agentHooks: { cell: '✓t', note: '#1224 writes them to settings.json; not rerun' },
     },
@@ -1603,7 +1748,7 @@ export const TOOLS = {
       user: { format: 'agy', reads: [{ base: 'home', path: '.gemini/config/mcp_config.json', evidence: 'verified' }] },
       project: { judgedTeamaiOnly: true, format: 'agy', reads: [{ base: 'project', path: '.agents/plugins/teamai/mcp_config.json', when: 'workspaceUnder', evidence: 'verified' }] },
     },
-    hooks: { user: { channel: 'adapter', adapter: 'agy-hooks', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home' },
+    hooks: { user: { channel: 'adapter', adapter: 'agy-hooks', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: false, shell: 'system', teamHooks: 'home', needsBundle: true },
     sessions: ['agy'],
     launch: 'agy',
     autoCompact: 'none',
@@ -1620,7 +1765,6 @@ export const TOOLS = {
       stats: '✓v',
       tokens: { cell: '◐v', note: 'agy 1.4.10 session read 2026-10-31; it names no model, so its tokens show unpriced' },
       aiBackend: '✓v',
-      votesJudge: { cell: '✗v', note: 'agy 1.4.8 PostToolUse carries no tool output, so a teamai recall run never reaches the recall log' },
       sessionJudge: { cell: '✓t', note: 'invoke_subagent starts a fresh conversation that gets only its prompt (agy 1.4.8); no session variable, so the session names its tool with --tools; not run' },
       agentHooks: { cell: '✓t', note: 'runs from teamai\'s team-hook bridge, which can block a tool call; the dispatcher hands it a Claude payload' },
     },
@@ -1630,6 +1774,13 @@ export const TOOLS = {
 export function isToolId(value: string): value is ToolId {
   return Object.hasOwn(TOOLS, value);
 }
+
+/** Tools whose own model settings teamai adds delivered models to. */
+export type DeliveredModelTool = 'openclaw' | 'hermes' | 'dsh';
+
+// SAFETY: only the three descriptors above carry `receivesDeliveredModels`, so the filter selects exactly DeliveredModelTool.
+export const DELIVERED_MODEL_TOOLS = Object.keys(TOOLS)
+  .filter((tool) => isToolId(tool) && 'receivesDeliveredModels' in TOOLS[tool]) as DeliveredModelTool[];
 
 /** Whether releases before #1221 wrote `tool`'s hooks and MCP servers under its default home when the home moved (`Home.moves.defaultHomeLeftovers`). */
 export function hasDefaultHomeLeftovers(tool: ToolId): boolean {
@@ -1728,8 +1879,16 @@ const CUSTOM_TOOL = {
     stopReply: false,
     shell: 'system',
     teamHooks: 'home',
+    needsBundle: false,
   },
 } as const satisfies Pick<ToolDescriptor, 'rules' | 'blocks' | 'agents' | 'mcp' | 'hooks'>;
+
+/** How `tool` reads a rule folder's files (`RuleFolderReach`): a custom tool, or one with no cell, gets `copy`. */
+export function ruleFolderReachOf(tool: string): RuleFolderReach {
+  const descriptor: ToolDescriptor | undefined = isToolId(tool) ? TOOLS[tool] : undefined;
+
+  return descriptor?.ruleFolders ?? { reach: 'copy' };
+}
 
 /** The channels of `tool`: its descriptor's, or `CUSTOM_TOOL`'s for a custom tool id. */
 export function channelsOf(tool: string): Pick<ToolDescriptor, 'rules' | 'blocks' | 'agents' | 'mcp' | 'hooks'> {
@@ -1800,6 +1959,22 @@ export function hookSettingsFormatOf(tool: string): HookFormat | null {
   return null;
 }
 
+/** How `tool` parses its hook settings file: the syntax of its settings channel, else strict JSON. */
+export function hookSyntaxOf(tool: string): JsonSyntax {
+  const { hooks } = channelsOf(tool);
+
+  for (const channel of [hooks.user, hooks.self]) if (channel instanceof Object && channel.channel === 'settings') return channel.syntax ?? 'json';
+
+  return 'json';
+}
+
+/** How `tool` parses its MCP file in `scope`: that channel's syntax, else strict JSON. */
+export function mcpSyntaxOf(tool: string, scope: 'user' | 'project'): JsonSyntax {
+  const channel = channelsOf(tool).mcp[scope];
+
+  return channel instanceof Object ? channel.syntax ?? 'json' : 'json';
+}
+
 /** The shape teamai reads and writes `tool`'s hook file in: its settings format, else Claude's, which the DeepSeek Harness adapter writes and an earlier release wrote for a tool that reads none. */
 export function hookFormatOf(tool: string): HookFormat {
   return hookSettingsFormatOf(tool) ?? 'claude';
@@ -1812,4 +1987,19 @@ export function mcpFormatOf(tool: string): McpFormat | null {
   for (const channel of [mcp.user, mcp.project]) if (channel instanceof Object) return channel.format;
 
   return null;
+}
+
+/**
+ * The scope `tool` takes an MCP server in when the install is `scope`. A tool
+ * whose descriptor names no project MCP file writes its user config instead of
+ * skipping the server, as its skills already land in the one place it reads
+ * (OpenClaw's workspace, Hermes' and DSH's home). A tool with neither channel
+ * keeps `scope`: it is skipped either way.
+ */
+export function mcpScopeFor(tool: string, scope: 'user' | 'project'): 'user' | 'project' {
+  const { mcp } = channelsOf(tool);
+
+  if (scope === 'project' && (mcp.project === 'none' || mcp.project === 'unknown') && mcp.user instanceof Object) return 'user';
+
+  return scope;
 }

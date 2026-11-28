@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import fse from 'fs-extra';
 import { z } from 'zod';
 import { loadState, saveState, loadLocalConfig, loadTeamConfig, resolveConfigForDir } from './config.js';
-import { resolveEffectiveUpdatePolicy } from './update-policy.js';
+import { resolveEffectiveUpdatePolicy, VERSION_CHECK_TIMEOUT, INSTALL_TIMEOUT, HOOK_REFRESH_TIMEOUT } from './update-policy.js';
 import { resolveTeamaiEntryScript } from './builtin-hooks.js';
 import { log } from './utils/logger.js';
 import { errnoCode, expandHome, ensureDir } from './utils/fs.js';
@@ -19,8 +19,23 @@ import { askConfirmation, isInteractive } from './utils/prompt.js';
 // without pulling in update.ts' dependency graph. They are re-exported here
 // for backwards compatibility with existing callers of `./update.js`.
 import { getCurrentVersion, getCurrentPackageName } from './package-info.js';
+import { isVoltaPackageImage, prefixFromEntryPath } from './install-prefix.js';
+import { compareVersions } from './version.js';
+import {
+  describeInstallation,
+  installationNotes,
+  packageDirFromEntry,
+  readInstalledVersion,
+  selectOtherInstallation,
+  setInstallationUpdate,
+  type InstallationRecord,
+} from './installations.js';
 
 export { getCurrentVersion, getCurrentPackageName };
+
+export { isVoltaPackageImage, prefixFromEntryPath } from './install-prefix.js';
+
+export { compareVersions } from './version.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -32,8 +47,6 @@ const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 /** Tencent internal tnpm registry (for @tencent/ scoped package). */
 const TNPM_REGISTRY = 'http://r.tnpm.oa.com';
 
-const VERSION_CHECK_TIMEOUT = 5000;
-const INSTALL_TIMEOUT = 60000;
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 // ─── Helpers ────────────────────────────────────────────
@@ -52,6 +65,34 @@ export function resolveRegistryForPackage(pkgName: string): string {
   if (pkgName.startsWith('@tencent/')) return TNPM_REGISTRY;
 
   return PUBLIC_REGISTRY;
+}
+
+const KilledErrorSchema = z.object({ killed: z.literal(true) });
+
+/**
+ * Whether an `execFile` rejection is the install being cut off rather than
+ * npm reporting a problem of its own. Three shapes reach here:
+ *
+ * - the `timeout` firing: Node kills the child with a signal, leaves `code`
+ *   null and puts the bare command line in the message;
+ * - the output cap: an install that writes more than `maxBuffer` fails with
+ *   `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`, which on a verbose npm install is
+ *   a long build, not a broken one;
+ * - npm giving up on the registry itself: it exits 1 and prints
+ *   `npm error code ETIMEDOUT`, which Node appends to the message while the
+ *   error code stays 1.
+ *
+ * Only the third names the timeout, so the message still has to be read for it
+ * — npm's own registry timeout has no other tell (#1685).
+ */
+function isInterruptedInstall(cause: unknown, message: string): boolean {
+  const code = errnoCode(cause);
+
+  if (code === 'ETIMEDOUT' || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true;
+
+  if (message.includes('ETIMEDOUT')) return true;
+
+  return KilledErrorSchema.safeParse(cause).success;
 }
 
 /**
@@ -91,43 +132,6 @@ export function resolveNpmCommand(): NpmCommand {
 }
 
 /**
- * Derive the npm install target from an entry-script path. Two npm-managed
- * layouts are recognized:
- * - POSIX global: `<prefix>/lib/node_modules/<pkg>` — npm -g re-adds the lib/
- *   component itself, so the prefix it expects is the slice above it.
- * - Flat/vendored: `<prefix>/node_modules/<pkg>` (bundled runtimes). POSIX npm
- *   -g CANNOT reinstall into this layout (it always nests under lib/), so the
- *   caller must install non-globally with --prefix — hence the `global` flag.
- * Returns null when the entry cannot be attributed to an npm-managed install
- * (e.g. a linked checkout). Exported for testing — split out from
- * resolveInstallPrefix.
- */
-export function prefixFromEntryPath(entry: string, posix: boolean): { prefix: string; global: boolean } | null {
-  const marker = `${path.sep}node_modules${path.sep}`;
-  const idx = entry.lastIndexOf(marker);
-
-  if (idx <= 0) return null;
-  const root = entry.slice(0, idx);
-  const pkgDir = getCurrentPackageName();
-
-  // POSIX global layout: npm re-adds the lib/ component, so hand it the slice
-  // above and let it nest back down to where the running package sits.
-  if (posix && path.basename(root) === 'lib') {
-    const prefix = path.dirname(root);
-
-    return fs.existsSync(path.join(prefix, 'lib', 'node_modules', pkgDir))
-      ? { prefix, global: true }
-      : null;
-  }
-
-  // Flat layout (<root>/node_modules/<pkg>): the sanity check verifies the
-  // layout that was actually matched, not the one npm would have created.
-  return fs.existsSync(path.join(root, 'node_modules', pkgDir))
-    ? { prefix: root, global: !posix }
-    : null;
-}
-
-/**
  * Resolve the install target the running CLI lives in
  * (<prefix>/[lib/]node_modules/<pkg>/...) so a self-update reinstalls into
  * the same location. Returns null when the entry cannot be attributed to an
@@ -138,26 +142,168 @@ function resolveInstallPrefix(): { prefix: string; global: boolean } | null {
   return prefixFromEntryPath(fileURLToPath(import.meta.url), process.platform !== 'win32');
 }
 
-/** `$VOLTA_HOME/tools/image/packages/<name>`, including the default `~/.volta` and `%LOCALAPPDATA%\\Volta` homes. */
-const VOLTA_PACKAGE_IMAGE = /(?:^|\/)\.?volta\/tools\/image\/packages\//i;
+/** The one file the package cannot work without. */
+const CLI_ENTRY = path.join('dist', 'index.js');
 
 /**
- * A Volta package image is not an npm prefix. `npm install -g --prefix` there
- * removes the current executable before the new one is in place.
- * `voltaHome` defaults to `VOLTA_HOME`; pass `''` to ignore a custom home.
+ * npm moves the installed package aside to `.<name>-<hash>` inside
+ * node_modules before it unpacks the new copy, and renames it back only once
+ * that copy is written. An install that dies in between — the 60 s timeout, or
+ * a running `teamai` holding the files on Windows — leaves the moved copy
+ * behind and nothing where the CLI was, which is how the `teamai` command
+ * disappears. The moved directory still holds the last version that worked, so
+ * put it back.
+ *
+ * Never deletes anything: a leftover from an even older npm stays where it is,
+ * and the most recent one is the one restored.
+ *
+ * npm creates the new `teamai-cli/` before it fetches the tarball, so a hard
+ * kill (TerminateProcess on Windows) leaves an *empty* directory where the
+ * package was — and nothing in it. That counts as missing here: it is moved
+ * aside, never deleted, and the previous copy comes back over it.
+ *
+ * Returns the directory that was moved back, or null when there was nothing to
+ * do.
  */
-export function isVoltaPackageImage(filePath: string, voltaHome = process.env.VOLTA_HOME): boolean {
-  if (voltaHome) {
-    const root = path.resolve(voltaHome, 'tools', 'image', 'packages');
-    const resolved = path.resolve(filePath);
-    const fold = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
-    const file = fold(resolved);
-    const dir = fold(root);
+export function restoreInterruptedInstall(pkgDir: string): string | null {
+  // npm writes the tarball file by file and package.json tends to land first,
+  // so a manifest proves nothing: a kill after it leaves a "complete" package
+  // with no CLI in it. Only the entry means the copy is usable.
+  if (fs.existsSync(path.join(pkgDir, CLI_ENTRY))) return null;
 
-    if (file === dir || file.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep)) return true;
+  if (fs.existsSync(pkgDir)) {
+    // Empty or half-written: step it aside so the previous copy can take the
+    // name. Renamed, not removed — a partial tree may hold something the user
+    // put there, and leaving it is cheaper than guessing.
+    try {
+      fs.renameSync(pkgDir, `${pkgDir}.incomplete-${Date.now()}`);
+    } catch {
+      return null; // held by a surviving process: cannot free the name
+    }
   }
 
-  return VOLTA_PACKAGE_IMAGE.test(filePath.replace(/\\/g, '/'));
+  const parent = path.dirname(pkgDir);
+  const stagingPrefix = `.${path.basename(pkgDir)}-`;
+  const leftovers: { dir: string; mtime: number }[] = [];
+
+  try {
+    for (const name of fs.readdirSync(parent)) {
+      if (!name.startsWith(stagingPrefix)) continue;
+
+      const dir = path.join(parent, name);
+
+      try {
+        const stat = fs.statSync(dir);
+
+        if (stat.isDirectory()) leftovers.push({ dir, mtime: stat.mtimeMs });
+      } catch { /* gone between readdir and stat */ }
+    }
+  } catch {
+    return null; // no parent directory: nothing to restore from
+  }
+
+  leftovers.sort((a, b) => b.mtime - a.mtime);
+
+  for (const { dir } of leftovers) {
+    try {
+      fs.renameSync(dir, pkgDir);
+
+      return dir;
+    } catch { /* locked by a surviving process: an older copy beats none */ }
+  }
+
+  return null;
+}
+
+/**
+ * Put back the command shims npm moved aside with the package.
+ *
+ * npm renames `<prefix>/bin/teamai` to `bin/.teamai-<hash>` the same way it
+ * renames the package, and on Windows the `teamai.cmd` / `teamai.ps1` shims in
+ * the prefix get the same treatment. Restoring the package directory alone
+ * leaves the command gone, which is the half of the symptom a user notices.
+ *
+ * The prefix comes from the caller: on POSIX the package sits at
+ * `<prefix>/lib/node_modules/<pkg>`, so walking up from `pkgDir` lands on
+ * `<prefix>/lib` and misses `bin/`. Both shim locations are checked, because a
+ * Windows install with Git Bash on PATH gets the extensionless shim too.
+ *
+ * Returns the shim names that were put back.
+ */
+export function restoreInterruptedBins(pkgDir: string, prefix: string): string[] {
+  const names = binNames(pkgDir);
+  const restored: string[] = [];
+
+  for (const dir of [path.join(prefix, 'bin'), prefix]) {
+    for (const name of names) {
+      for (const ext of ['', '.cmd', '.ps1']) {
+        const target = `${name}${ext}`;
+        const movedAside = newestMovedAside(dir, `.${target}-`);
+
+        if (!movedAside) continue;
+
+        const destination = path.join(dir, target);
+
+        if (fs.existsSync(destination)) continue;
+
+        try {
+          fs.renameSync(movedAside, destination);
+          restored.push(target);
+        } catch { /* held by a surviving process: leave it */ }
+      }
+    }
+  }
+
+  return restored;
+}
+
+/** A manifest whose `bin` is the command name, or a map of name to entry. */
+const ManifestWithSingleBin = z.object({ name: z.string(), bin: z.string() });
+const ManifestWithBinMap = z.object({ bin: z.record(z.string(), z.string()) });
+
+/** Shims named in the restored manifest; `teamai` when it cannot be read. */
+function binNames(pkgDir: string): string[] {
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    const single = ManifestWithSingleBin.safeParse(raw);
+
+    if (single.success) return [single.data.name];
+
+    const mapped = ManifestWithBinMap.safeParse(raw);
+
+    if (mapped.success) {
+      const names = Object.keys(mapped.data.bin);
+
+      if (names.length > 0) return names;
+    }
+  } catch { /* restored copy has no manifest: fall back to the package name */ }
+
+  return ['teamai'];
+}
+
+/** Newest file in `dir` whose name starts with `marker`, else null. */
+function newestMovedAside(dir: string, marker: string): string | null {
+  let newest: { file: string; mtime: number } | null = null;
+
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (!entry.startsWith(marker)) continue;
+
+      const file = path.join(dir, entry);
+
+      try {
+        const stat = fs.statSync(file);
+
+        if (stat.isFile() && (!newest || stat.mtimeMs > newest.mtime)) {
+          newest = { file, mtime: stat.mtimeMs };
+        }
+      } catch { /* gone between readdir and stat */ }
+    }
+  } catch {
+    return null; // no such directory in this prefix
+  }
+
+  return newest?.file ?? null;
 }
 
 /**
@@ -195,37 +341,6 @@ export async function fetchLatestVersion(
 
     return null;
   }
-}
-
-/**
- * Compare two semver version strings.
- * Handles prerelease suffixes: a version with prerelease (e.g. 1.2.3-beta.1)
- * is always older than the same numeric version without one (semver §11).
- * Returns: -1 if a < b, 0 if equal, 1 if a > b
- */
-export function compareVersions(a: string, b: string): number {
-  const [coreA, preA] = a.split('-', 2);
-  const [coreB, preB] = b.split('-', 2);
-
-  const partsA = coreA.split('.').map(Number);
-  const partsB = coreB.split('.').map(Number);
-  const len = Math.max(partsA.length, partsB.length);
-
-  for (let i = 0; i < len; i++) {
-    const pa = partsA[i] ?? 0;
-    const pb = partsB[i] ?? 0;
-
-    if (pa > pb) return 1;
-
-    if (pa < pb) return -1;
-  }
-
-  // Numeric cores are equal — prerelease is lower than release (semver §11)
-  if (preA && !preB) return -1;
-
-  if (!preA && preB) return 1;
-
-  return 0;
 }
 
 /**
@@ -833,7 +948,8 @@ export async function checkForUpdate(options?: { force?: boolean; dryRun?: boole
     return { available: compareVersions(current, latest) < 0, current, latest, source };
   };
 
-  const hasCache = isCacheValid(state.lastUpdateCheck);
+  // A legacy null does not say which installation was current when the registry was checked.
+  const hasCache = isCacheValid(state.lastUpdateCheck) && Boolean(state.availableUpdate);
 
   // Use cached result if valid
   if (!options?.force && hasCache) return cached('cache');
@@ -859,7 +975,7 @@ export async function checkForUpdate(options?: { force?: boolean; dryRun?: boole
     await saveState({
       ...state,
       lastUpdateCheck: new Date().toISOString(),
-      availableUpdate: available ? latest : null,
+      availableUpdate: latest,
     });
   }
 
@@ -887,27 +1003,191 @@ function registryUnreachableMessage(result: CheckResult): string | null {
 }
 
 /**
- * What a self-update attempt did. `failed` means the install itself failed:
+ * What a self-update attempt did. `failed` means the requested update did not complete:
  * the difference matters to `teamai update`, which must not report success,
  * and to the hook path, which discards the exit status anyway.
+ *
+ * `unreachable` is the registry being down while the last check found nothing
+ * newer, so nothing was requested and nothing failed: `teamai update` exits 0 as
+ * it always has, while the hook path records it as `failed`.
  */
-export type UpdateOutcome = 'ok' | 'failed';
+export type UpdateOutcome = 'ok' | 'skipped' | 'failed' | 'unreachable';
+
+/**
+ * Install `latest` into one registered npm-global copy that is not the running
+ * one. The copy's own prefix is passed explicitly, its package.json is read
+ * back after npm exits, and hooks are deliberately left alone: the active
+ * session stays bound to the copy that runs it (#1753).
+ */
+async function updateRegisteredCopy(
+  record: InstallationRecord,
+  latest: string,
+  pkgName: string,
+  registry: string,
+): Promise<boolean> {
+  const pkgDir = packageDirFromEntry(record.entry);
+  const prefix = record.prefix;
+
+  if (!prefix) return true;
+
+  if (isVoltaPackageImage(record.entry) || isVoltaPackageImage(prefix)) {
+    const message =
+      `Update skipped: the registered copy at ${prefix} is managed by Volta. ` +
+      `Upgrade it with "volta install ${pkgName}@latest".`;
+
+    log.warn(message);
+    setInstallationUpdate(record.id, 'skipped', message);
+
+    return true;
+  }
+
+  const before = readInstalledVersion(pkgDir);
+
+  if (!before || compareVersions(before, latest) >= 0) {
+    setInstallationUpdate(
+      record.id,
+      'skipped',
+      before ? `Already up to date (v${before})` : `Could not read the version at ${pkgDir}`,
+      before ?? undefined,
+    );
+
+    return true;
+  }
+
+  const npm = resolveNpmCommand();
+
+  try {
+    await execFileAsync(
+      npm.cmd,
+      [
+        ...npm.args,
+        'install', '-g', `${pkgName}@${latest}`,
+        `--prefix=${prefix}`,
+        `--registry=${registry}`,
+      ],
+      { timeout: INSTALL_TIMEOUT, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+    );
+  } catch (e) {
+    const restored = restoreInterruptedInstall(pkgDir);
+    const restoredBins = restoreInterruptedBins(pkgDir, prefix);
+    const reason = e instanceof Error ? e.message : String(e);
+
+    let message = `Updating the registered copy at ${prefix} failed: ${reason}.`;
+
+    if (restored) {
+      message += ` Put the previous install back from ${path.basename(restored)}`;
+      message += restoredBins.length > 0 ? ` and its command (${restoredBins.join(', ')}).` : '.';
+    }
+
+    log.warn(message);
+    log.persist(message);
+    setInstallationUpdate(record.id, 'failed', message);
+
+    return false;
+  }
+
+  const after = readInstalledVersion(pkgDir);
+
+  // npm exiting 0 only says the command ran. The intended prefix is the only
+  // proof that this copy changed, not the default one (#1752).
+  if (after !== latest) {
+    const restored = restoreInterruptedInstall(pkgDir);
+    const restoredBins = restoreInterruptedBins(pkgDir, prefix);
+
+    let message =
+      `npm reported success, but the copy at ${prefix} is v${after ?? 'unknown'} ` +
+      `(expected v${latest}). Update it manually.`;
+
+    if (restored) {
+      message += ` Put the previous install back from ${path.basename(restored)}`;
+      message += restoredBins.length > 0 ? ` and its command (${restoredBins.join(', ')}).` : '.';
+    }
+
+    log.warn(message);
+    log.persist(message);
+    setInstallationUpdate(record.id, 'failed', message, after ?? undefined);
+
+    return false;
+  }
+
+  const message = `Updated the registered TeamAI copy at ${prefix} to v${latest}`;
+
+  log.success(message);
+  setInstallationUpdate(record.id, 'updated', message, latest);
+
+  return true;
+}
+
+/** Automatic hooks keep a diagnostic record; an explicit update also shows the remedy. */
+function reportUnsupportedUpdate(message: string, automatic: boolean): void {
+  if (automatic) log.debug(message);
+  else {
+    log.warn(message);
+    log.persist(message);
+  }
+}
 
 /**
  * Perform the actual update (check + install based on policy). The CLI is
  * shared by the whole machine, so one scope decides: the user scope when there
  * is one, else `runningScope`, the scope the update runs in.
  */
-export async function doUpdate(runningScope: LocalConfig | null, options?: { force?: boolean }): Promise<UpdateOutcome> {
+export async function doUpdate(runningScope: LocalConfig | null, options?: { force?: boolean; automatic?: boolean }): Promise<UpdateOutcome> {
   const result = await checkForUpdate(options);
   const unreachable = registryUnreachableMessage(result);
 
   if (unreachable) log.warn(unreachable);
 
-  if (!result.available) {
-    if (!unreachable) log.info(`Already up to date (v${result.current})`);
+  const runningEntry = fileURLToPath(import.meta.url);
 
-    return 'ok';
+  if (!result.available) {
+    const otherCandidate = result.source === 'unknown'
+      ? null
+      : selectOtherInstallation(result.latest, runningEntry);
+
+    if (!otherCandidate) {
+      if (unreachable) return 'unreachable';
+
+      log.info(`Already up to date (v${result.current})`);
+
+      return 'skipped';
+    }
+
+    // The running copy is current, but another registered copy is not. That
+    // copy only moves under the member's own opt-in, never because `auto`
+    // happened to be on for the copy that ran (#1753).
+    // oxlint-disable-next-line teamai/config-load-options -- an automatic update reads the same member policy as a self-update
+    const localConfig = await loadLocalConfig().catch(() => null) ?? runningScope;
+    const teamConfig = localConfig ? await loadTeamConfig(localConfig.repo.localPath) : null;
+    const policy = resolveEffectiveUpdatePolicy(localConfig, teamConfig);
+
+    if (policy !== 'auto' || localConfig?.updateOtherInstallations !== true) {
+      log.info(`Already up to date (v${result.current})`);
+
+      return 'skipped';
+    }
+
+    const pkgName = getCurrentPackageName();
+    const locked = await acquireLock();
+
+    if (!locked) {
+      log.warn('Another update is in progress, skipping');
+
+      return 'skipped';
+    }
+
+    try {
+      const updated = await updateRegisteredCopy(
+        otherCandidate,
+        result.latest,
+        pkgName,
+        resolveRegistryForPackage(pkgName),
+      );
+
+      return updated ? 'ok' : 'failed';
+    } finally {
+      await releaseLock();
+    }
   }
 
   // Load configs for update policy. Team config is the default; local
@@ -928,7 +1208,7 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
 
     log.debug(`Auto-update skipped: ${reason}`);
 
-    return 'ok';
+    return 'skipped';
   }
 
   // Refuse unsupported install layouts before prompting, so nobody confirms
@@ -950,13 +1230,15 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
       'and rebuild it; to switch to the published package, run ' +
       `"npm install -g ${pkgName} --registry=${registry}".`;
 
-    log.warn(message);
-    log.persist(message);
+    reportUnsupportedUpdate(message, options?.automatic === true);
 
-    return 'ok';
+    return 'skipped';
   }
 
   const entry = fileURLToPath(import.meta.url);
+  // The directory the running CLI was installed into; npm is about to move it
+  // aside and put a new copy there.
+  const pkgDir = path.dirname(path.dirname(entry));
 
   if (isVoltaPackageImage(entry) || isVoltaPackageImage(target.prefix)) {
     // Volta's image looks like a POSIX global prefix (<image>/lib/node_modules),
@@ -968,10 +1250,9 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
       'so an interrupted update leaves the `teamai` command missing. ' +
       `Upgrade with "volta install ${pkgName}@latest".`;
 
-    log.warn(message);
-    log.persist(message);
+    reportUnsupportedUpdate(message, options?.automatic === true);
 
-    return 'ok';
+    return 'skipped';
   }
 
   if (!target.global) {
@@ -984,17 +1265,16 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
       `Self-update is not supported for the vendored install at ${target.prefix} ` +
       '(npm would relocate or prune the runtime tree) — update manually.';
 
-    log.warn(message);
-    log.persist(message);
+    reportUnsupportedUpdate(message, options?.automatic === true);
 
-    return 'ok';
+    return 'skipped';
   }
 
   if (policy === 'prompt') {
     if (!isInteractive()) {
       log.info(`Update available: v${result.current} → v${result.latest}. Run "teamai update" to upgrade.`);
 
-      return 'ok';
+      return 'skipped';
     }
 
     const confirmed = await askConfirmation(
@@ -1004,17 +1284,18 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
     if (!confirmed) {
       log.info('Update skipped');
 
-      return 'ok';
+      return 'skipped';
     }
   }
 
   // auto policy or user confirmed — proceed with install
+  const runningRecordId = describeInstallation(runningEntry, result.latest).id;
   const locked = await acquireLock();
 
   if (!locked) {
     log.warn('Another update is in progress, skipping');
 
-    return 'ok';
+    return 'skipped';
   }
 
   try {
@@ -1023,13 +1304,33 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
       npm.cmd,
       [
         ...npm.args,
-        'install', '-g', pkgName,
+        'install', '-g', `${pkgName}@${result.latest}`,
         `--prefix=${target.prefix}`,
         `--registry=${registry}`,
       ],
-      { timeout: INSTALL_TIMEOUT, windowsHide: true },
+      { timeout: INSTALL_TIMEOUT, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
     );
-    log.success(`Updated teamai to v${result.latest}`);
+
+    // A zero exit does not prove the copy landed where the CLI runs from: npm
+    // writes the new version aside and renames it in at the end, so a detached
+    // install that outlived its parent can report success with the old copy
+    // still moved aside.
+    const restoredOnSuccess = restoreInterruptedInstall(pkgDir);
+    const binsOnSuccess = restoreInterruptedBins(pkgDir, target.prefix);
+
+    if (restoredOnSuccess) {
+      const message =
+        `npm reported success, but ${pkgDir} was missing: put the previous install back from ` +
+        `${path.basename(restoredOnSuccess)}` +
+        (binsOnSuccess.length > 0 ? ` and its command (${binsOnSuccess.join(', ')})` : '') +
+        '. Run "teamai update" again to retry.';
+
+      log.warn(message);
+      log.persist(message);
+      setInstallationUpdate(runningRecordId, 'failed', message);
+
+      return 'failed';
+    }
 
     const updatedEntry = resolveTeamaiEntryScript();
 
@@ -1048,9 +1349,14 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
 
           log.warn(message);
           log.persist(message);
+          setInstallationUpdate(runningRecordId, 'failed', message);
+
+          return 'failed';
         }
       } catch { /* verification is best-effort */ }
     }
+
+    log.success(`Updated teamai to v${result.latest}`);
 
     // Refresh hooks using new version's code (spawn new process so updated code is loaded).
     // PATH-less subprocesses (bundled runtimes) may not have `teamai` on PATH:
@@ -1062,13 +1368,27 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
         : { cmd: 'teamai', args: ['hooks', 'inject', '--silent'] };
 
       await execFileAsync(refresh.cmd, refresh.args, {
-        timeout: 15_000,
+        timeout: HOOK_REFRESH_TIMEOUT,
         windowsHide: true,
       });
       log.success('Refreshed hooks with new version');
     } catch (e) {
-      log.error(`Hook refresh after update skipped: ${e instanceof Error ? e.message : String(e)}`);
+      const message = `Hook refresh after update skipped: ${e instanceof Error ? e.message : String(e)}`;
+
+      log.error(message);
+      setInstallationUpdate(runningRecordId, 'failed', message);
+
+      return 'failed';
     }
+
+    // Record success only after the whole update finished: the install, the
+    // version read-back and the hook refresh (#1753 review).
+    setInstallationUpdate(
+      runningRecordId,
+      'updated',
+      `Updated this TeamAI copy to v${result.latest}`,
+      result.latest,
+    );
   } catch (e) {
     const msg = e instanceof Error ? e.message : '';
 
@@ -1076,16 +1396,32 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
 
     if (msg.includes('EACCES') || errnoCode(e) === 'EACCES') {
       message = 'Permission denied. Run "teamai update" manually with appropriate permissions.';
-    } else if (msg.includes('ETIMEDOUT') || msg.includes('timed out')) {
-      message = 'Update timed out. Try again later.';
+    } else if (isInterruptedInstall(e, msg)) {
+      message = 'Update was interrupted. Try again later.';
     } else {
       message = `Update failed: ${msg}. Run "teamai update" manually.`;
     }
 
     // Hooks discard stderr: without the file copy, a failed auto-update leaves
     // no trace anywhere — the one failure the reporter cannot hand over.
+    // The install may also have taken the CLI's own directory with it: npm
+    // renames the package aside first, so a failure in between leaves no
+    // `teamai` to run at all.
+    const restored = restoreInterruptedInstall(pkgDir);
+    const restoredBins = restoreInterruptedBins(pkgDir, target.prefix);
+
+    if (restored) {
+      message += ` Put the previous install back from ${path.basename(restored)}`;
+      message += restoredBins.length > 0
+        ? ` and its command (${restoredBins.join(', ')}).`
+        : '.';
+    } else if (!fs.existsSync(path.join(pkgDir, CLI_ENTRY))) {
+      message += ` ${pkgDir} is missing: reinstall with "npm install -g ${pkgName}".`;
+    }
+
     log.warn(message);
     log.persist(message);
+    setInstallationUpdate(runningRecordId, 'failed', message);
 
     return 'failed';
   } finally {
@@ -1102,6 +1438,21 @@ export interface UpdateOptions {
   dryRun?: boolean;
   verbose?: boolean;
   silent?: boolean;
+}
+
+/**
+ * Show every copy this machine has run. `teamai update` is the one command a
+ * member runs to understand update coverage, and a copy npm must not touch is
+ * only useful with its manual remedy (#1753).
+ */
+function printInstallations(): void {
+  const notes = installationNotes();
+
+  if (notes.length === 0) return;
+
+  log.info('Registered installations:');
+
+  for (const note of notes) log.info(`  ${note}`);
 }
 
 /**
@@ -1123,6 +1474,8 @@ export async function update(options: UpdateOptions): Promise<void> {
       log.info(`Already up to date (v${result.current})`);
     }
 
+    printInstallations();
+
     return;
   }
 
@@ -1131,4 +1484,6 @@ export async function update(options: UpdateOptions): Promise<void> {
   if (await doUpdate(await resolveConfigForDir(), { force: true }) === 'failed') {
     process.exitCode = 1;
   }
+
+  printInstallations();
 }

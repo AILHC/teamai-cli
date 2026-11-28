@@ -1,6 +1,6 @@
 {
   "name": "teamai-cli",
-  "version": "0.29.0-hc.1",
+  "version": "0.30.0-hc.1",
   "description": "TeamAI — Make Every Team AI Native (skill sync + shared knowledge base, powered by Git)",
   "type": "module",
   "bin": {
@@ -14,6 +14,9 @@
     "!**/*.pyc",
     "agents",
     "workflows",
+    "rules",
+    "scorers",
+    "hooks",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -23,6 +26,8 @@
   },
   "scripts": {
     "build": "tsup",
+    "verify": "node scripts/verify.mjs",
+    "verify:world": "node scripts/verify.mjs world",
     "dev": "tsup --watch",
     "test": "vitest run",
     "pretest:e2e": "npm run build",
@@ -58,6 +63,8 @@
     "fflate": "^0.8.3",
     "fs-extra": "^11.2.0",
     "gray-matter": "^4.0.3",
+    "json5": "^2.2.3",
+    "jsonc-parser": "^3.3.1",
     "listr2": "^9.0.5",
     "ora": "^8.1.0",
     "semver": "^7.8.5",

@@ -24,7 +24,7 @@ export type JsonObject = { [key: string]: JsonValue };
 export const JsonObjectSchema = z.record(z.string(), JsonValueSchema) satisfies z.ZodType<JsonObject>;
 
 /** Whether a JSON value is an object, not an array, a primitive or null: JSON and YAML parse every object as an Object instance. */
-export function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+export function isJsonObject(value: unknown): value is JsonObject {
   return value instanceof Object && !Array.isArray(value);
 }
 
@@ -140,7 +140,7 @@ export const SharingConfigSchema = z.object({
     /** Auto-apply team hooks during `teamai pull`. When false, pull only hints;
      *  the user must run `teamai hooks inject` to apply (explicit consent). */
     autoApply: z.boolean().default(true),
-    /** Restrict team hook commands to scripts under ~/.teamai/team-scripts/. */
+    /** Keep only team hook commands that run from their hook folder through ${TEAMAI_HOOK_DIR} or from ~/.teamai/team-scripts/. */
     requireTeamScripts: z.boolean().default(false),
   }).optional(),
   recall: z.object({
@@ -680,16 +680,26 @@ export const DEFAULT_TOOL_PATHS = {
   codebuddy: { skills: '.codebuddy/skills', rules: '.codebuddy/rules', settings: '.codebuddy/settings.json', claudemd: '.codebuddy/CODEBUDDY.md', agents: '.codebuddy/agents', mcp: '.codebuddy/mcp.json', mcpProject: '.mcp.json' },
   // OpenClaw reads no rules directory: in user scope its team rules are a
   // block in the workspace AGENTS.md, and a project gets none (#946).
-  openclaw: { skills: '.openclaw/skills', claudemd: '.openclaw/workspace/AGENTS.md' },
-  hermes: { skills: '.hermes/skills', claudemd: 'AGENTS.md' },
+  // MCP servers live under `mcp.servers` of openclaw.json: one user channel,
+  // no project one (its only project file is the shared AGENTS.md).
+  openclaw: { skills: '.openclaw/skills', claudemd: '.openclaw/workspace/AGENTS.md', mcp: '.openclaw/openclaw.json' },
+  // Hermes keeps one YAML config per profile, which its home move resolves.
+  hermes: { skills: '.hermes/skills', claudemd: 'AGENTS.md', mcp: '.hermes/config.yaml' },
   // DeepSeek Harness: skills synced to ~/.dsh/skills, which its skill-filesystem
   // provider scans as user-dsh root (rank 400). dsh discovers both directory
-  // bundles (<name>/SKILL.md) and flat Markdown files there natively.
-  dsh: { skills: '.dsh/skills' },
+  // bundles (<name>/SKILL.md) and flat Markdown files there natively. MCP servers
+  // are mcp-client instances in the home patch dsh applies on every boot.
+  dsh: { skills: '.dsh/skills', mcp: '.dsh/cordis.patch.yml' },
   // WorkBuddy runs CodeBuddy's engine: in a project it reads CodeBuddy's
   // .codebuddy/rules, which the two share (one copy), and in user scope its
   // own ~/.workbuddy/rules (#946). Its install probe stays .workbuddy
   // (`locate`'s install gate), whatever directory its rules land in.
+  //
+  // `rules` and `agents` are the project-scope values, so `userScope` restates
+  // both for the user scope: the engine resolves them against the app's data
+  // root (`<configDir>/rules`, `<configDir>/agents`), not against the
+  // project's `.codebuddy/`. The restatement is what `applyWorkBuddyLiveRoot`
+  // moves to the live root — the project paths must not follow it.
   workbuddy: {
     skills: '.workbuddy/skills',
     rules: '.codebuddy/rules',
@@ -698,7 +708,7 @@ export const DEFAULT_TOOL_PATHS = {
     agents: '.workbuddy/agents',
     mcp: '.workbuddy/mcp.json',
     mcpProject: '.mcp.json',
-    userScope: { rules: '.workbuddy/rules' },
+    userScope: { rules: '.workbuddy/rules', agents: '.workbuddy/agents' },
   },
   // OpenCode reads project config from <root>/.opencode/ but user config from
   // ~/.config/opencode/ — a different prefix, hence userScope. Skills are also
@@ -755,11 +765,11 @@ export const TeamaiConfigBaseSchema = z.object({
    */
   scope: ScopeEnum.optional(),
   /**
-   * Single-repo mode marker. Committed to main inside <repo>/.teamai/teamai.yaml
+   * Self mode marker. Committed to main inside <repo>/.teamai/teamai.yaml
    * so it travels with `git clone`. When a teammate clones a repo carrying
    * `mode: self` but has no local config yet, teamai auto-bootstraps the machine
    * side (write local config, inject hooks, register member). undefined = a
-   * standalone team repo (existing behavior). See detectProjectConfig / bootstrapSelfRepo.
+   * standalone team repo (existing behavior). See detectProjectConfig / bootstrapSelfMode.
    */
   mode: z.enum(['self']).optional(),
   reviewers: z.array(z.string()).default([]),
@@ -784,15 +794,19 @@ export const TeamaiConfigBaseSchema = z.object({
    * written, so a value this teamai cannot use never fails the file; `doctor` reports it.
    */
   sessions: z.unknown().optional(),
+  /** `workflows.retention` and `workflows.driver`, the team's defaults for its members: kept as written, so a wrong value never fails the file. */
+  workflows: z.object({ retention: z.unknown().optional(), driver: z.unknown().optional() }).optional().catch(undefined),
   /**
    * Language of the agent-facing texts teamai injects: the built-in
-   * teamai-recall rule, the todowrite-hint, and the mr-hint.
-   * `en` is English only. `zh` or omitted keeps the historical bilingual
-   * text, byte for byte (#1014).
+   * teamai-recall rule, the todowrite-hint, the mr-hint, and the friction
+   * reminder. `en` is English only. `zh` or omitted keeps the historical
+   * bilingual text, byte for byte (#1014), except that `zh` shows the friction
+   * reminder in Chinese. A hint's `<text>.en.md` or `<text>.zh.md` is used when
+   * its folder has one (#1787).
    */
   language: z.enum(['en', 'zh']).optional(),
   /** Team-owned Node scripts. Distinct from `sharing.hooks.requireTeamScripts`
-   * (the `~/.teamai/team-scripts/` trust boundary for hook commands). Every
+   * (which keeps only hook commands from a hook folder or `~/.teamai/team-scripts/`). Every
    * entry is optional. An older CLI that only knows `postPull` strips the
    * other keys instead of rejecting the file, so a team can add one before
    * every member upgrades. Each `path` is relative to the team repo root and
@@ -888,6 +902,10 @@ export const MemberWorkflowSettingsSchema = z.object({
   sandbox: z.boolean().optional(),
   /** What a workflow step may use on this machine, whatever driver runs it. An unset key allows. */
   allow: AllowSchema.optional(),
+  /** How long `doctor --fix` leaves what a settled run left behind: a duration or never. Kept as written; `resolveRetention` reads it. */
+  retention: z.unknown().optional(),
+  /** The driver `teamai score`, `teamai score --drain` and the finished-sessions hook start their runs for. Kept as written; `driveByDefault` reads it. */
+  driver: z.unknown().optional(),
 });
 
 export type MemberWorkflowSettings = z.infer<typeof MemberWorkflowSettingsSchema>;
@@ -920,6 +938,13 @@ export const MemberSettingsSchema = z.object({
   codexTrustEnabled: z.boolean().optional(),
   updatePolicy: z.enum(['auto', 'prompt', 'skip']).optional(),
   /**
+   * Let an automatic update install a newer version into the other npm-global
+   * copies this machine has run (#1753). Off by default: `updatePolicy: auto`
+   * keeps its meaning of updating the copy that runs. Only `auto` uses it;
+   * `prompt` and `skip` never install unattended.
+   */
+  updateOtherInstallations: z.boolean().optional(),
+  /**
    * Per-machine map from a gateway/proxy model alias to a model the price
    * catalog (`src/token-usage/model-prices.json`) lists, so the dashboard can
    * price requests whose transcript records an opaque alias (e.g.
@@ -948,6 +973,18 @@ export const MemberSettingsSchema = z.object({
     sessions: z.unknown().optional(),
     /** How many sessions a local day may lease for judging; 0 turns session scoring off. Another value is kept as its text, which sets nothing. */
     daily_limit: z.union([z.number().int().nonnegative(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
+    /**
+     * Ask a finished session's judge one routing question per skill it was delivered, over the team's
+     * `scorers/scoring.yaml`; in ~/.teamai/config.yaml below a workspace or self scope, only false applies. Another value
+     * is kept as its text, which sets nothing.
+     */
+    skill_routing: z.union([z.boolean(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
+    /**
+     * Ask a finished session's judge whether it adopted each recalled doc it never opened (#1391), over the team's
+     * `scorers/scoring.yaml`; in ~/.teamai/config.yaml below a workspace or self scope, only false applies. Another value
+     * is kept as its text, which sets nothing.
+     */
+    recall_adoption: z.union([z.boolean(), z.string()]).optional().catch(({ input }) => JSON.stringify(input)),
   }).optional(),
 });
 
@@ -972,7 +1009,7 @@ export const LocalConfigSchema = z.object({
      * Team repo backend. Defaults to 'git' for backward compatibility.
      * - 'git':  a standalone team repo cloned to <home>/team-repo.
      * - 'http': a git-free HTTP team repo (read-only consumer).
-     * - 'self': single-repo mode — the business repo IS the team repo.
+     * - 'self': self mode — the business repo IS the team repo.
      *           Knowledge lives on main under <businessRepoRoot>/.teamai/;
      *           reports (members/sessions/votes/stats) live on the
      *           `teamai-reports` orphan branch. localPath = <businessRepoRoot>/.teamai.
@@ -1096,6 +1133,11 @@ export type LocalConfig = z.infer<typeof LocalConfigSchema> & {
    * knowledge (skills, rules, agents, docs, instructions, learnings, wiki); hooks, MCP, env and models stay the member's.
    */
   stepRole?: string;
+  /**
+   * The config file a run with no `teamai init` built for itself in a temporary directory (`EphemeralScope`). Runtime-only:
+   * every process of the run gets it as `TEAMAI_EPHEMERAL_CONFIG` and loads this config, never one from its directory.
+   */
+  ephemeralConfig?: string;
 };
 
 /**
@@ -1218,7 +1260,7 @@ const PlacementRecordSchema = z.object({ path: z.string(), blob: z.string() });
 export type PlacementRecord = z.infer<typeof PlacementRecordSchema>;
 
 /**
- * The member's choices that decide which team assets a pull delivers (#1178), as that pull read them from
+ * The member's choices that decide which team resources a pull delivers (#1178), as that pull read them from
  * `LocalConfig`. The lists are sorted, so the same choices compare equal however they were entered.
  */
 export const DeliverySelectionSchema = z.object({
@@ -1319,11 +1361,18 @@ export const StateSchema = z.object({
     children: z.string().optional(),
     /** The selection the last pull that delivered into this checkout read. Absent in a record an older CLI wrote. */
     selection: DeliverySelectionSchema.optional(),
+    /** The folders the last full pull of this checkout left out (#1791), by path. Absent in a record an older CLI wrote. */
+    skippedFolders: z.array(z.string()).optional(),
     /**
      * The `claudeMdExcludes` entries teamai wrote into this checkout's
      * `.claude/settings.local.json` for the workspaces above it (#913).
      */
     claudeMdExcludes: z.array(z.string()).optional(),
+    /**
+     * The `permissions.additionalDirectories` entries teamai added to a tool's user settings so the tool reads the
+     * rule folders this scope delivers (#1787), by settings file.
+     */
+    ruleFolderGrants: z.record(z.string(), z.array(z.string())).optional(),
   })).optional(),
   /**
    * The exclude files holding each git exclude owner's block that this
@@ -1427,6 +1476,7 @@ export const StateSchema = z.object({
    */
   opencodeContextEntries: z.array(z.object({ config: z.string(), entry: z.string() })).optional(),
   lastUpdateCheck: z.string().nullable().default(null),
+  /** Last checked registry version, also when the checking installation was already current. */
   availableUpdate: z.string().nullable().default(null),
 });
 
@@ -1488,6 +1538,8 @@ export interface ResourceItem {
   needsDeliveredBlob?: boolean;
   /** Repo-backed resources placed into a namespace: the shared-root path the author keeps editing. */
   prePlacementPath?: string;
+  /** Rules only: a rule folder, `rules/[<ns>/]<name>/RULE.md` with the files it names (#1787). `sourcePath` is its RULE.md. */
+  folder?: true;
 }
 
 export interface ResourceDiff {
@@ -1584,6 +1636,8 @@ export interface HookDef {
   shell?: 'powershell';
   /** Per-hook timeout in seconds (tool-specific; omitted = tool default). */
   timeout?: number;
+  /** The tool starts the hook and does not wait for it (Claude Code and Codex `"async": true`). */
+  async?: true;
   /**
    * Codex only: the token count past which Codex keeps just the start and end
    * of the hook's additionalContext. 0 turns that off. Omitted = Codex's 2,500.
@@ -1593,6 +1647,18 @@ export interface HookDef {
   description: string;
   /** Team hooks only: restrict to these tools (default = all hook-capable tools). */
   tools?: string[];
+  /** A team hook folder's (#1787): `command` rendered from this, with its folder delivered at `dest`. */
+  folder?: TeamHookFolder;
+}
+
+/** Where a team hook folder's command comes from, so each tool can render it as its file needs (#1787, common rule 10). */
+export interface TeamHookFolder {
+  /** The command as `HOOK.yaml` writes it, `${TEAMAI_HOOK_DIR}` included. */
+  readonly command: string;
+  /** The absolute path the folder is delivered at. */
+  readonly dest: string;
+  /** Self mode: the worktree the folder is delivered in, which a tool's project-directory variable can stand for; else null. */
+  readonly projectRoot: string | null;
 }
 
 // ─── Hook payloads (what an agent sends a hook on stdin) ─────
@@ -1696,7 +1762,7 @@ export type ManagedMcpManifest = Record<string, ManagedMcpRecord[]>;
 /**
  * Ownership key for the managed-MCP manifest, per tool and scope.
  *
- * The P1 partition (issue #374) keys the data home by the shared `projectAnchor`,
+ * The P1 partition (issue #374) keys the data home by the shared `repoAnchor`,
  * so the main checkout and every linked worktree share ONE managed-mcp.json.
  * But a project MCP file (`<workspace>/.mcp.json`, `.codex/config.toml`, …) is
  * per-worktree. If the manifest key were just `<tool>:project`, one worktree's
@@ -1824,6 +1890,13 @@ export interface GlobalOptions {
    * while the team repo is unreachable; the session's full pull fetches.
    */
   localOnly?: boolean;
+  /**
+   * Internal (the inline preparation of a new checkout from git's hook): the
+   * delivered git exclude sync lists this checkout's files and drops no line,
+   * asking git about this checkout alone. The detached pull the hook hands
+   * over to then syncs every checkout's lines.
+   */
+  gitExcludeAddOnly?: boolean;
   /**
    * Internal (post-merge/post-rewrite git hooks, with `inline`): fetch the team repo
    * whatever its fetch stamp says, and give up after this many ms; the scope
@@ -2218,12 +2291,12 @@ export interface DashboardEvent {
    */
   dataHome?: string;
   /**
-   * Stable identity of the git repo holding `cwd` (`resolveAnchors().projectAnchor`),
+   * Stable identity of the git repo holding `cwd` (`resolveAnchors().repoAnchor`),
    * shared by all of its worktrees, so a session is attributed to its repo even
    * after its worktree is removed (#809). An event whose `cwd` no longer exists
    * carries the session's last anchor (#810). Absent outside git, on events that
    * record no `cwd` (Copilot), and on events written before this field existed;
-   * attribution then uses the session's last anchor, else `cwd`.
+   * attribution then uses the session's last anchor, else `cwd`. The key keeps its first name: events on disk carry it.
    */
   projectAnchor?: string;
   /**
@@ -2463,6 +2536,18 @@ export const TRANSCRIPT_REJECT_MARKERS = [
   "doesn't want to proceed with this tool use",
 ];
 
+/**
+ * Substrings that mark a tool_result the host refused to run before it started:
+ * Claude Code's auto-mode classifier could not answer, so it blocked the call
+ * rather than letting the tool fail. The message names the member's gateway
+ * model first (`RCH10-CQ-2MM is temporarily unavailable (timed out), so auto
+ * mode cannot determine the safety of Bash right now`), so nothing before this
+ * marker is matched (#1821).
+ */
+export const TRANSCRIPT_HOST_BLOCK_MARKERS = [
+  'auto mode cannot determine the safety of',
+];
+
 // ─── Contribute (session auto-contribute) ────────────
 //
 //  Friction-based threshold detection (a session is worth documenting when the
@@ -2535,53 +2620,8 @@ export const SessionShareOfferedSchema = z.object({ publish: z.boolean(), scorer
 
 export type SessionShareOffered = z.infer<typeof SessionShareOfferedSchema>;
 
-/**
- * Layer 1 (fast-path) threshold: if toolCount < this, skip reading events.jsonl.
- * Also doubles as a HARD GATE on hint emission — a session with fewer than this
- * many tool calls never triggers a hint no matter how much friction it shows
- * (a one-command session the user rejected is not knowledge-base material).
- */
-export const CONTRIBUTE_BASE_THRESHOLD = 15;
-
-/**
- * Friction score threshold: minimum score to show contribute hint.
- *
- * Calibrated so ONE clear primary friction signal (a single interrupt, rejection,
- * or correction — each worth CONTRIBUTE_*_WEIGHT = 20) crosses it, while the scale
- * nudge alone (diversity + skill, max ~10) never can. Combined with the toolCount
- * hard gate, this fires only on substantive sessions that actually hit friction.
- */
-export const CONTRIBUTE_SMART_THRESHOLD = 20;
-
-// ─── Friction score weights ──────────────────────────
-//  A session earns points from signals that the user had to correct or the AI
-//  had to fight — not from raw activity. Any single strong signal (one interrupt,
-//  one rejection, one correction) lands near the threshold; scale (tool count /
-//  duration) only nudges and can never trigger on its own.
-
-/** Points per user interrupt (ESC mid-output — the user stopped a wrong direction). */
-export const CONTRIBUTE_INTERRUPT_WEIGHT = 20;
-
-/** Points per tool rejection (user denied a tool call — explicit course block). */
-export const CONTRIBUTE_REJECT_WEIGHT = 20;
-
-/** Points per correction (re-prompt with a correction keyword right after a stop). */
-export const CONTRIBUTE_CORRECTION_WEIGHT = 20;
-
-/**
- * Tool-error (retry) score gradient: genuine tool failures the AI had to work
- * around. Keyed by count thresholds → points; the highest matching tier wins.
- * Distinct from a single fluke error — it takes a few to signal a real struggle.
- */
-export const CONTRIBUTE_TOOLERROR_TIERS: ReadonlyArray<{ min: number; points: number }> = [
-  { min: 8, points: 25 },
-  { min: 5, points: 18 },
-  { min: 3, points: 10 },
-];
-
-/** Small scale bonus (diversity + skill use) — nudges, never triggers alone. Max ~10. */
-export const CONTRIBUTE_SKILL_BONUS = 5;
-export const CONTRIBUTE_DIVERSITY_BONUS_MAX = 5;
+// The friction reminder's thresholds and weights are `with:` of
+// hooks/teamai-friction-reminder/HOOK.yaml (#1787), which a team may replace.
 
 /**
  * Debounce TTL for contribute-check re-evaluation. Within this window the
@@ -2590,15 +2630,6 @@ export const CONTRIBUTE_DIVERSITY_BONUS_MAX = 5;
  * zero-score snapshot.
  */
 export const CONTRIBUTE_FASTPATH_TTL_MS = 5 * 60 * 1000;
-
-/** Phase 2: bonus when all recalls return zero results (knowledge gap) */
-export const CONTRIBUTE_KNOWLEDGE_GAP_BONUS = 20;
-
-/** Phase 2: bonus when recalls return results but top score is very low */
-export const CONTRIBUTE_LOW_QUALITY_BONUS = 10;
-
-/** Phase 2: threshold below which recall results are considered low quality */
-export const CONTRIBUTE_LOW_QUALITY_THRESHOLD = 5.0;
 
 /** Phase 2: git commit is neutral (no bonus, no penalty) */
 export const CONTRIBUTE_GIT_COMMIT_DOWNWEIGHT = 0;
@@ -2675,14 +2706,14 @@ export interface SearchIndexEntry {
   /** Snippet from codebase graph recall (depth-dependent content preview). */
   snippet?: string;
   /**
-   * The asset's path in the team tree (e.g. `rules/payments.md`,
+   * The resource's path in the team tree (e.g. `rules/payments.md`,
    * `learnings/<id>`, `skills/<namespace>/<skill>`), set at index build time.
    * Relations resolve against this, never against the absolute `path`, which
    * differs per member and per checkout (#1552).
    */
   treePath?: string;
-  /** Outgoing asset relations declared in `related:` frontmatter or derived from local links (#1552). */
-  related?: import('./asset-relations.js').StoredRelation[];
+  /** Outgoing resource relations declared in `related:` frontmatter or derived from local links (#1552). */
+  related?: import('./resource-relations.js').StoredRelation[];
 }
 
 /** Schema version of the on-disk search-index.json (bump on breaking change). */
@@ -2732,20 +2763,36 @@ export const UserVotesSchema = z.looseObject({
 
 export type UserVotes = z.infer<typeof UserVotesSchema>;
 
-/** Vote entry with dual counters (V2). */
+/** A counter of a vote entry a teamai before #1391 did not write: absent until a delta first moves it. */
+const OptionalCountSchema = z.number().optional().catch(undefined);
+
+/**
+ * Vote entry with dual counters (V2). `upvoted_count` is every upvote, so any reader keeps reading the total; the
+ * adoption estimator (#1391) also reads which of them a judge gave, how many sessions a judge asked about the doc, and
+ * how many sessions recalled it. A counter a later teamai adds is kept as written.
+ */
 const VoteEntryV2Schema = z.looseObject({
   recalled_count: z.number().catch(0),
   upvoted_count: z.number().catch(0),
   last_recalled_at: z.string().catch(''),
   last_upvoted_at: z.string().optional().catch(undefined),
+  judge_upvoted_count: OptionalCountSchema,
+  judged_count: OptionalCountSchema,
+  recalled_session_count: OptionalCountSchema,
 });
 
 export type VoteEntryV2 = z.infer<typeof VoteEntryV2Schema>;
 
-/** Unsynchronized delta for a single document (V2). */
+/**
+ * Unsynchronized delta for a single document (V2): each `<counter>_delta` moves the entry's `<counter>_count` when it
+ * merges, so a counter a later teamai adds travels too.
+ */
 const VoteDeltaSchema = z.looseObject({
   recalled_delta: z.number().catch(0),
   upvoted_delta: z.number().catch(0),
+  judge_upvoted_delta: OptionalCountSchema,
+  judged_delta: OptionalCountSchema,
+  recalled_session_delta: OptionalCountSchema,
 });
 
 export type VoteDelta = z.infer<typeof VoteDeltaSchema>;
@@ -2821,6 +2868,9 @@ export const UserVotesV2Schema = z.looseObject({
   votes: voteTableSchema(VoteEntryV2Schema).nullish().transform((table) => table ?? {}),
   deltas: VoteDeltasSchema.nullish().transform((table) => table ?? {}),
   upvotedSessions: UpvoteLedgerSchema.optional().catch(undefined),
+  // Each identity shares one atomic write with its counters. `pull` forgets both once the recall log stopped naming the session (forgetSessionIdentities).
+  recalledSessions: z.record(z.string(), VoteIdsSchema).optional(),
+  adoptionCredits: z.record(z.string(), VoteIdsSchema).optional(),
   pendingSync: PendingVoteSyncSchema.optional().catch(undefined),
   deliveredSyncIds: VoteIdsSchema.optional().catch(undefined),
 });
@@ -2902,7 +2952,7 @@ export type CultureFrontmatter = z.infer<typeof CultureFrontmatterSchema>;
  * workspace root (subdirectory/worktree aware via `resolveAnchors`).
  *
  * This is deliberately separate from the per-project machine-data home: a later
- * phase (P1) keys machine-local data by the shared `projectAnchor` (the repository identity) under `~/.teamai/projects/<slug>/`, while resources continue to land
+ * phase (P1) keys machine-local data by the shared `repoAnchor` (the repository identity) under `~/.teamai/projects/<slug>/`, while resources continue to land
  * at the workspace root returned here. This function only ever governs resource
  * landing, never machine-data location.
  */
@@ -2930,12 +2980,40 @@ export const DEFAULT_CLAUDE_ROOT = '.claude';
 
 export const CODEX_TOOL_ID = 'codex';
 
-/** WorkBuddy's toolPaths id and pre-5.7 root segment (#946). */
+/**
+ * WorkBuddy's toolPaths id and its data root under $HOME.
+ *
+ * Both roots are the app's, not two generations of one app: `.workbuddy` is
+ * WorkBuddy's, `.workbuddy-ai` is WorkBuddy AI's (the international edition,
+ * a separate install with its own `WorkBuddyAI.exe` and update channel). A
+ * machine can hold both, so which one is live is read, never assumed (#1273).
+ */
 export const WORKBUDDY_TOOL_ID = 'workbuddy';
 export const WORKBUDDY_TOOL_ROOT = '.workbuddy';
 
-/** WorkBuddy 5.7+'s runtime root (#1273). */
-export const WORKBUDDY_NEW_GENERATION_ROOT = '.workbuddy-ai';
+/** WorkBuddy AI's data root — the sibling product's, resolved the same way (#1273). */
+export const WORKBUDDY_AI_ROOT = '.workbuddy-ai';
+
+/** The file the app rewrites in the root it starts from, whose timestamp names the live app (#1273). */
+export const WORKBUDDY_LAST_LAUNCH_FILE = 'last-launch.json';
+
+/**
+ * The user-scope leaves that sit directly under WorkBuddy's data root and move
+ * with it (#1273). Both `.mcp.json` spellings are here because the engine reads
+ * them in that order.
+ *
+ * `settings.json` is absent on purpose: hooks are resolved from it and hooks
+ * still write the default root, so moving it would report a delivery that never
+ * lands. Any other spelling — a team's `userScope.rules: '.workbuddy/shared-rules'`
+ * — is an override, and an override names a destination that must be kept.
+ */
+export const WORKBUDDY_LIVE_ROOT_LEAVES: ReadonlySet<string> = new Set([
+  'skills',
+  'rules',
+  'agents',
+  'mcp.json',
+  '.mcp.json',
+]);
 
 /** Muse Code (Meta), whose CLI binary is `muse`. */
 export const MUSE_TOOL_ID = 'muse';
@@ -2971,8 +3049,31 @@ export interface RelocatableTool {
  * The home and path flavor a tool root resolves against: this process's by
  * default, or a member's machine described by `locate`'s host, so a Linux test
  * can resolve a Windows member's recorded roots.
+ *
+ * `readTextNow` and `existsNow` default to this process's filesystem, and carry
+ * the names `Host` already uses, so a `Host` is a `HomePaths` and `locate` reads
+ * the machine it was asked about rather than the one running the inspection (#1273).
  */
-export type HomePaths = { readonly home: string; readonly path: path.PlatformPath };
+export type HomePaths = {
+  readonly home: string;
+  readonly path: path.PlatformPath;
+  readonly readTextNow?: (file: string) => string | null;
+  readonly existsNow?: (file: string) => boolean;
+};
+
+function readTextAt(at: HomePaths, file: string): string | null {
+  if (at.readTextNow !== undefined) return at.readTextNow(file);
+
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function existsAt(at: HomePaths, file: string): boolean {
+  return at.existsNow !== undefined ? at.existsNow(file) : fs.existsSync(file);
+}
 
 function processHomePaths(): HomePaths {
   return { home: getUserHome(), path };
@@ -3039,8 +3140,9 @@ function isAddressableRootSegment(segment: string): boolean {
  * the variables say. `toolPaths.cursor` therefore has to stay put, and a key
  * named `cursor` would move it: `applyToolRoots` re-roots the `toolPaths` entry
  * of every key it finds. So the two names below stand for roots, not tools, and
- * only the two writers that address those roots read them (`sessionStoreDir`
- * in `locate.ts` and `cursorConfigDir` below).
+ * the code that addresses those roots reads them (`sessionStoreDir` in
+ * `locate.ts`, `cursorConfigDir` below, and the MCP approval gate in
+ * `readGatesOf`).
  *
  * Those two keys carry no `toolPaths` entry, which is also why `doctor`'s
  * `buildToolRootChecks` skips them: the check compares where teamai would write
@@ -3095,7 +3197,7 @@ export function toolRootRejection(dir: string, at: HomePaths = processHomePaths(
  *
  * Read in exactly two commands: `teamai init` records the answer into
  * `toolRoots.<tool>`, and `teamai doctor` reports a recorded value that no
- * longer matches. Everything else reads the recorded value, so a teamai run
+ * longer matches. The verify ledger also reads it, to check the shell's homes. Everything else reads the recorded value, so a teamai run
  * from a shell that happens not to export the variable (a hook, a cron, a
  * different terminal) still writes where that tool reads.
  */
@@ -3143,7 +3245,7 @@ export function isAgentDisabled(localConfig: { disabledAgents?: string[] }, tool
  */
 /**
  * Synthetic toolPaths key used only to make `teamai push` scan the active tree's
- * .teamai/{skills,rules} in single-repo mode (see pushCore). It is never written
+ * .teamai/{skills,rules} in self mode (see pushCore). It is never written
  * to disk and never used by pull — the leading marker keeps it from colliding
  * with any real agent id. It is not a tool, so tool exclusions never apply to it.
  */
@@ -3369,35 +3471,127 @@ export function applyToolRoots(
 }
 
 /**
- * WorkBuddy 5.7+ moved its runtime to `.workbuddy-ai/` and stops reading
- * `.workbuddy/` (#1273), so skills go to the directory the app actually scans
- * — live-verified in the issue (13 team skills showed in the live `/` menu).
- * The new root wins whenever it exists, because an upgrade leaves the old one
- * behind as an unread leftover. Only the default skills path swaps, so a team
- * that redirected on purpose keeps its own. Every other surface keeps its
- * `.workbuddy/` path: written there while that root exists, held by `locate`
- * once it is gone. Returns the same object when no swap fires.
+ * Which WorkBuddy root the app on this machine last started from (#1273).
+ *
+ * `.workbuddy/` belongs to WorkBuddy and `.workbuddy-ai/` to WorkBuddy AI, and
+ * either can outlive the other: uninstalling one leaves its root behind, and
+ * then both exist while only one has a running app behind it. Presence cannot
+ * tell which. `last-launch.json` can — the app rewrites it in the root it
+ * starts from, so the newer timestamp names the app that is actually there.
+ *
+ * `undecided` when neither root records a launch — a project directory, or a
+ * build that predates the file. Callers then fall back to presence, the only
+ * evidence there was before this check.
  */
-function applyWorkBuddyGeneration(
+export function workbuddyLaunchedFrom(
+  roots: { readonly old: string; readonly new: string },
+  readText: (file: string) => string | null,
+  joinPath: (dir: string, file: string) => string = path.join,
+): 'old' | 'new' | 'undecided' {
+  const launchedAt = (root: string): number | undefined => {
+    const text = readText(joinPath(root, WORKBUDDY_LAST_LAUNCH_FILE));
+
+    if (text === null) return undefined;
+
+    try {
+      const record = z.object({ timestamp: z.string() }).safeParse(JSON.parse(text));
+      const at = record.success ? Date.parse(record.data.timestamp) : Number.NaN;
+
+      return Number.isNaN(at) ? undefined : at;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const oldAt = launchedAt(roots.old);
+  const newAt = launchedAt(roots.new);
+
+  if (oldAt === undefined) return newAt === undefined ? 'undecided' : 'new';
+
+  if (newAt === undefined) return 'old';
+
+  return newAt >= oldAt ? 'new' : 'old';
+}
+
+/**
+ * WorkBuddy keeps its per-user data under a root the app picks, and the
+ * surfaces teamai writes resolve as fixed leaves under it (#1273): the engine
+ * reads `<configDir>/rules`, `<configDir>/agents` and `<configDir>/mcp.json`
+ * (plus `skills/` beside them). `WORKBUDDY_CONFIG_DIR` names that root at
+ * runtime; the fallback is `~/.workbuddy` for WorkBuddy and `~/.workbuddy-ai`
+ * for WorkBuddy AI, its international edition. Those are two products with a
+ * root each, not two generations of one, so both can sit on one machine.
+ *
+ * Which of the two is running comes from `workbuddyLaunchedFrom`: the launch
+ * record is rewritten in the root the app starts from, so the newer one wins
+ * even when the other product left its root behind. When neither root records
+ * a launch, the new root existing still wins, the rule this had before (#1290).
+ *
+ * Only the four default paths swap, so a team that redirected on purpose keeps
+ * its own. `settings` deliberately stays put — the hooks half of #1273 owns it.
+ * Project scope keeps every project path (only `skills` moves there, as
+ * before): its rules and agents live under the project's `.codebuddy/`, which
+ * no root change touches. Returns the same object when no swap fires.
+ */
+function applyWorkBuddyLiveRoot(
   toolPaths: Record<string, z.infer<typeof ToolPathsSchema>>,
   localConfig: { scope?: Scope; projectRoot?: string },
+  at: HomePaths,
 ): z.infer<typeof ToolPathsTableSchema> {
   const workbuddy = toolPaths[WORKBUDDY_TOOL_ID];
 
-  if (!workbuddy || workbuddy.skills !== '.workbuddy/skills') return toolPaths;
+  if (!workbuddy || workbuddy.skills !== `${WORKBUDDY_TOOL_ROOT}/skills`) return toolPaths;
 
-  const baseDir = localConfig.scope === 'project' && localConfig.projectRoot !== undefined
-    ? localConfig.projectRoot
-    : getUserHome();
+  const projectRoot = localConfig.scope === 'project' ? localConfig.projectRoot : undefined;
+  const projectScope = projectRoot !== undefined;
 
-  // The new root present means 5.7+ is the live generation (an upgrade leaves
-  // `.workbuddy/` behind as a leftover the app no longer reads), so it wins
-  // even when both roots exist (#1290).
-  if (fs.existsSync(path.join(baseDir, WORKBUDDY_NEW_GENERATION_ROOT))) {
-    return { ...toolPaths, [WORKBUDDY_TOOL_ID]: { ...workbuddy, skills: `${WORKBUDDY_NEW_GENERATION_ROOT}/skills` } };
+  // `at.home`, not this process's home: `locate` answers about the machine it
+  // was handed, and the swap has to read that machine's `last-launch.json` (#1273).
+  const baseDir = projectRoot ?? at.home;
+  const newRoot = at.path.join(baseDir, WORKBUDDY_AI_ROOT);
+  const oldRoot = at.path.join(baseDir, WORKBUDDY_TOOL_ROOT);
+
+  const launched = workbuddyLaunchedFrom(
+    { old: oldRoot, new: newRoot },
+    (file) => readTextAt(at, file),
+    (dir, file) => at.path.join(dir, file),
+  );
+
+  if (launched !== 'new' && !(launched === 'undecided' && existsAt(at, newRoot))) return toolPaths;
+
+  if (projectScope) {
+    return { ...toolPaths, [WORKBUDDY_TOOL_ID]: { ...workbuddy, skills: `${WORKBUDDY_AI_ROOT}/skills` } };
   }
 
-  return toolPaths;
+  return { ...toolPaths, [WORKBUDDY_TOOL_ID]: moveWorkbuddyUserPaths(workbuddy) };
+}
+
+/**
+ * The WorkBuddy user paths that move with the live root: skills, the MCP file,
+ * and the user rules and agents `userScope` restates for the engine's
+ * `<configDir>/…` leaves. Each value moves only while it still holds its
+ * default, so a team override survives.
+ */
+function moveWorkbuddyUserPaths(
+  workbuddy: z.infer<typeof ToolPathsSchema>,
+): z.infer<typeof ToolPathsSchema> {
+  const moved = (value: string | undefined, leaf: string): string | undefined =>
+    value === `${WORKBUDDY_TOOL_ROOT}/${leaf}` ? `${WORKBUDDY_AI_ROOT}/${leaf}` : value;
+
+  const userScope = workbuddy.userScope;
+
+  if (userScope === undefined) return { ...workbuddy, skills: `${WORKBUDDY_AI_ROOT}/skills` };
+
+  return {
+    ...workbuddy,
+    skills: `${WORKBUDDY_AI_ROOT}/skills`,
+    mcp: moved(workbuddy.mcp, 'mcp.json'),
+    userScope: {
+      ...userScope,
+      rules: userScope.rules === null ? null : moved(userScope.rules, 'rules'),
+      agents: moved(userScope.agents, 'agents'),
+    },
+  };
 }
 
 /**
@@ -3425,10 +3619,11 @@ export function scopedToolPaths(
   localConfig: { scope?: Scope; toolRoots?: Readonly<Record<string, string>> },
   at?: HomePaths,
 ): Record<string, z.infer<typeof ToolPathsSchema>> {
-  const generationAdjusted = applyWorkBuddyGeneration(teamConfig.toolPaths, localConfig);
+  const at0 = at ?? processHomePaths();
+  const liveRootAdjusted = applyWorkBuddyLiveRoot(teamConfig.toolPaths, localConfig, at0);
 
-  if (localConfig.scope !== 'user') return generationAdjusted;
-  const rooted = applyToolRoots(generationAdjusted, localConfig.toolRoots, at);
+  if (localConfig.scope !== 'user') return liveRootAdjusted;
+  const rooted = applyToolRoots(liveRootAdjusted, localConfig.toolRoots, at);
   const out: Record<string, z.infer<typeof ToolPathsSchema>> = {};
 
   for (const [tool, paths] of Object.entries(rooted)) {
@@ -3457,13 +3652,13 @@ export function scopedToolPaths(
 
   if (copilot?.hooks) out[COPILOT_TOOL_ID] = { ...copilot, hooks: `hooks/${path.basename(copilot.hooks)}` };
 
-  // Re-apply the WorkBuddy generation swap after the user-scope merge: a
+  // Re-apply the live-root swap after the user-scope merge: a
   // `userScope.skills` carrying the default `.workbuddy/skills` restores the
-  // unread old path over the adjusted one (#1290).
-  return applyWorkBuddyGeneration(out, localConfig);
+  // other product's path over the live one (#1290).
+  return applyWorkBuddyLiveRoot(out, localConfig, at0);
 }
 
-/** True when the local config is single-repo mode (the business repo is the team repo). */
+/** True when the local config is self mode (the business repo is the team repo). */
 export function isSelfMode(localConfig: { repo: { kind?: string } }): boolean {
   return localConfig.repo.kind === 'self';
 }
@@ -3500,6 +3695,15 @@ export const LEARNINGS_BRANCH = 'teamai-learnings';
 /** Worktree directory name that checks out the learnings orphan branch. */
 export const LEARNINGS_WORKTREE_DIRNAME = 'learnings-wt';
 
+/** The orphan branches teamai keeps team data on, which a workflow step with `deliver: publish` publishes to. */
+export const DATA_BRANCHES = [REPORTS_BRANCH, LEARNINGS_BRANCH] as const;
+
+export type DataBranch = typeof DATA_BRANCHES[number];
+
+export function isDataBranch(branch: string): branch is DataBranch {
+  return DATA_BRANCHES.some((data) => data === branch);
+}
+
 /** Worktree directory (under .teamai) used to stage knowledge PRs off the active tree. */
 export const KNOWLEDGE_WORKTREE_DIRNAME = 'knowledge-wt';
 
@@ -3533,14 +3737,14 @@ export const BOOTSTRAP_LOCK_FILENAME = '.bootstrap-lock';
 /**
  * Lock filename (in the project data home) serializing writes to the SHARED team
  * clone during pull/push. All worktrees of a repo resolve to the same partition
- * (keyed on projectAnchor), so this lock coordinates a `git pull`/`git push` that
+ * (keyed on repoAnchor), so this lock coordinates a `git pull`/`git push` that
  * could otherwise run concurrently from the main checkout and a worktree and
  * corrupt the shared clone.
  */
 export const SYNC_LOCK_FILENAME = '.sync-lock';
 
 /**
- * Directory holding team knowledge assets (skills/rules/docs/learnings/...).
+ * Directory holding team knowledge resources (skills/rules/docs/learnings/...).
  * All modes read/write knowledge under localConfig.repo.localPath:
  * - git/http: <home>/team-repo
  * - self:     <businessRepoRoot>/.teamai  (committed to main)
@@ -3556,14 +3760,14 @@ export function getKnowledgeDir(localConfig: LocalConfig): string {
  * phase — config.yaml/state.json and the team-repo clone).
  *
  * This is the single source of truth for the machine-data home, sitting beside
- * `getKnowledgeDir` (team knowledge assets) and `resolveBaseDir` (AI-tool
+ * `getKnowledgeDir` (team knowledge resources) and `resolveBaseDir` (AI-tool
  * resource landing = the workspace root). The three are orthogonal:
  * knowledge / resource-landing / machine-data.
  *
  * Today it returns `getTeamaiHome(scope, projectRoot)` — i.e. `<projectRoot>/.teamai`
  * for project scope, `~/.teamai` for user scope. A later phase (P1) redirects the
  * project-scope case to a per-project partition under `~/.teamai/projects/<slug>/`
- * keyed by the shared `projectAnchor`; every consumer already routes through this
+ * keyed by the shared `repoAnchor`; every consumer already routes through this
  * function, so that redirect happens in one place.
  */
 export function getDataHome(localConfig: LocalConfig): string {
@@ -3673,7 +3877,7 @@ export function getTeamaiHome(scope: Scope, projectRoot?: string): string {
  * backup: an older version may have left a secret there that the failed pull
  * must not apply.
  *
- * Normally this is `<teamaiHome>/env`. But in single-repo mode `<teamaiHome>` is
+ * Normally this is `<teamaiHome>/env`. But in self mode `<teamaiHome>` is
  * `<repo>/.teamai`, where `env/` is a committed DIRECTORY holding the shared
  * `env.yaml` — writing a file at `<teamaiHome>/env` there would collide with that
  * directory (EISDIR). So self mode uses `env.local`, which is gitignored (see
@@ -3770,7 +3974,7 @@ export function legacyManagedHooksPath(projectRoot: string): string {
  * - Non-self project scope → HOME + user manifest. `~/.claude` always exists,
  *   so the gate passes; the dispatch runtime identifies the active project via
  *   detectProjectConfig(stdin.cwd), so a projectRoot copy is unnecessary (#264).
- * - Self single-repo mode → projectRoot (its resolveBaseDir). Hooks live in the
+ * - Self mode → projectRoot (its resolveBaseDir). Hooks live in the
  *   business repo's tool dirs and are committed to main so a teammate's clone
  *   carries the session-start hook that self-heals ("clone = initialized").
  * - User scope → HOME (its resolveBaseDir).
@@ -3854,7 +4058,7 @@ export function recordedToolRootDir(
  * Returns null when there is nothing project-owned to sweep:
  * - user scope (only ever HOME),
  * - project scope without a projectRoot,
- * - self single-repo mode. Self mode's alternate location is HOME, which is
+ * - self mode. Self mode's alternate location is HOME, which is
  *   shared with any user-scope install and its user manifest — a blind
  *   removeAll there would clobber genuine user-scope hooks, so we never sweep
  *   it. (The cross-scope collision itself is tracked separately.)
@@ -3947,34 +4151,6 @@ export interface MRThread {
 export interface MRFetchOptions {
   /** Read the review threads too (default true). */
   discussions?: boolean;
-  /**
-   * The marker `teamai ci extract-mr --comment-marker` posts its comments
-   * with; those are left out of the threads, as comments with the default
-   * `<!-- teamai:` prefix always are.
-   */
-  commentMarker?: string;
-}
-
-/**
- * AI 对单个候选文件的分类结果。
- */
-export interface ClassifiedItem {
-  /** 源文件路径 */
-  sourcePath: string;
-  /** 原始文件内容（前 3000 字） */
-  rawContent: string;
-  /** 知识类型判断 */
-  type: 'rule' | 'doc' | 'learning';
-  /** AI 建议标题 */
-  title: string;
-  /** AI 生成的摘要 */
-  summary: string;
-  /** AI 建议的 tags */
-  tags: string[];
-  /** 分类置信度 0-1 */
-  confidence: number;
-  /** 是否为个人偏好/环境特定配置（true 则过滤，不导入团队库） */
-  isPersonal: boolean;
 }
 
 /**
@@ -3997,66 +4173,6 @@ export interface CodebaseSuggestion {
   action: 'add' | 'update' | 'noop';
   /** 建议写入的 Markdown 内容 */
   content: string;
-}
-
-/**
- * codebase.md lint 检查的单条问题。
- */
-export interface LintIssue {
-  /** 问题严重程度 */
-  severity: 'high' | 'medium' | 'low';
-  /** 问题类型 */
-  category: 'contradiction' | 'outdated' | 'orphan' | 'missing';
-  /** 问题位置（章节名或行号区间） */
-  location: string;
-  /** 问题描述 */
-  description: string;
-  /** 修复建议 */
-  suggestion: string;
-}
-
-/**
- * lintCodebaseMd 的返回结构，包含所有发现的问题与总体摘要。
- */
-export interface LintReport {
-  /** 所有 lint 问题列表 */
-  issues: LintIssue[];
-  /** 一句话总结 */
-  summary: string;
-}
-
-/**
- * 单条 import 会话条目，记录每个候选项的处理状态。
- */
-export interface ImportSessionItem {
-  /** 条目唯一 ID */
-  id: string;
-  /** 来源文件路径（本地文件导入时） */
-  sourcePath?: string;
-  /** MR URL（MR 导入时） */
-  mrUrl?: string;
-  /** 处理状态 */
-  status: 'pending' | 'accepted' | 'skipped' | 'edited';
-  /** AI 生成的 learning 草稿 */
-  learningDraft?: LearningDraft;
-  /** AI 生成的 codebase 变更建议 */
-  codebaseSuggestions?: CodebaseSuggestion[];
-}
-
-/**
- * import 会话的完整状态，持久化到 ~/.teamai/import-session.json 支持 --resume。
- */
-export interface ImportSession {
-  /** 会话唯一 ID */
-  id: string;
-  /** 创建时间（ISO 8601） */
-  createdAt: string;
-  /** 导入模式 */
-  mode: 'local' | 'mr' | 'dir';
-  /** 所有候选条目 */
-  items: ImportSessionItem[];
-  /** 已处理条目数（用于 --resume 进度恢复） */
-  progress: number;
 }
 
 // ─── Webhook types ──────────────────────────────────────

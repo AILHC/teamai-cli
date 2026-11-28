@@ -73,7 +73,7 @@ function hooksYaml(hooks: (Record<string, unknown> | [Record<string, unknown>, s
     const entries = hooks.map((hook) => {
         const [entry, source, replaces] = Array.isArray(hook) ? hook : [hook, 'hooks/hooks.yaml', null];
         const namespace = source === 'hooks/hooks.yaml' ? null : source.split('/')[1];
-        return { entry, name: entry.id, source, namespace, replaces };
+        return { entry: { kind: 'entry', hook: entry }, name: entry.id, source, namespace, replaces };
     });
     return { resolution: { kind: 'resolved', entries, active: [], notices: notices ?? [], repeated: [] }, builtin: { known: true, override: builtin } };
 }
@@ -437,18 +437,15 @@ describe('hooksList', () => {
             expect(mockedGetHookStatus).toHaveBeenCalledTimes(3);
             expect(mockedGetHookStatus).toHaveBeenCalledWith(
                 path.join('/home/testuser', '.claude/settings.json'),
-                'claude',
-                undefined,
+                { tool: 'claude', from: 'version', builtinOverride: undefined },
             );
             expect(mockedGetHookStatus).toHaveBeenCalledWith(
                 path.join('/home/testuser', '.claude-internal/settings.json'),
-                'claude-internal',
-                undefined,
+                { tool: 'claude-internal', from: 'version', builtinOverride: undefined },
             );
             expect(mockedGetHookStatus).toHaveBeenCalledWith(
                 path.join('/home/testuser', '.cursor/hooks.json'),
-                'cursor',
-                undefined,
+                { tool: 'cursor', from: 'version', builtinOverride: undefined },
             );
 
             const output = consoleLog.mock.calls.map((call) => String(call[0])).join('\n');
@@ -486,13 +483,11 @@ describe('hooksList', () => {
             expect(mockedGetHookStatus).toHaveBeenCalledTimes(3);
             expect(mockedGetHookStatus).toHaveBeenCalledWith(
                 path.join('/home/testuser', '.claude/settings.json'),
-                'claude',
-                undefined,
+                { tool: 'claude', from: 'version', builtinOverride: undefined },
             );
             expect(mockedGetHookStatus).not.toHaveBeenCalledWith(
                 path.join('/path/to/project', '.claude/settings.json'),
-                'claude',
-                undefined,
+                { tool: 'claude', from: 'version', builtinOverride: undefined },
             );
         } finally {
             restoreHome();
@@ -527,13 +522,11 @@ describe('hooksList', () => {
 
         expect(mockedGetHookStatus).toHaveBeenCalledWith(
             path.join('/home/testuser', '.qoder-cn', 'settings.json'),
-            'qoder-cn',
-            undefined,
+            { tool: 'qoder-cn', from: 'version', builtinOverride: undefined },
         );
         expect(mockedGetHookStatus).not.toHaveBeenCalledWith(
             path.join('/home/testuser', '.qoder', 'settings.json'),
-            'qoder-cn',
-            undefined,
+            { tool: 'qoder-cn', from: 'version', builtinOverride: undefined },
         );
     });
 
@@ -562,8 +555,8 @@ describe('hooksList', () => {
         }
 
         const shared = path.join(projectRoot, '.qoder', 'settings.json');
-        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, 'qoder', undefined);
-        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, 'qoder-cn', undefined);
+        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, { tool: 'qoder', from: 'version' });
+        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, { tool: 'qoder-cn', from: 'version' });
     });
 
     // #667: ownership of the file shared by Qoder and Qoder CN follows the
@@ -596,9 +589,9 @@ describe('hooksList', () => {
         }
 
         const shared = path.join(projectRoot, '.qoder', 'settings.json');
-        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, 'qoder-cn', undefined);
+        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, { tool: 'qoder-cn', from: 'version' });
         // `qoder` is not enabled, so it must not claim — and mis-probe — the file.
-        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, 'qoder', undefined);
+        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, { tool: 'qoder', from: 'version' });
     });
 
     // The same rule with no whitelist: `disabledAgents` alone moves ownership.
@@ -625,8 +618,8 @@ describe('hooksList', () => {
         }
 
         const shared = path.join(projectRoot, '.qoder', 'settings.json');
-        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, 'qoder-cn', undefined);
-        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, 'qoder', undefined);
+        expect(mockedGetHookStatus).toHaveBeenCalledWith(shared, { tool: 'qoder-cn', from: 'version' });
+        expect(mockedGetHookStatus).not.toHaveBeenCalledWith(shared, { tool: 'qoder', from: 'version' });
     });
 
     it('lists standalone Copilot hooks under COPILOT_HOME', async () => {
@@ -648,8 +641,7 @@ describe('hooksList', () => {
 
         expect(mockedGetHookStatus).toHaveBeenCalledWith(
             path.join(COPILOT_HOME_FIXTURE, 'hooks/teamai.json'),
-            'copilot',
-            undefined,
+            { tool: 'copilot', from: 'version', builtinOverride: undefined },
         );
     });
 
@@ -696,7 +688,7 @@ describe('hooksList', () => {
         const text = out.join('\n');
         const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
         const claude = builtinBlock(builtin, 'claude') ?? [];
-        expect(claude).toHaveLength(5);
+        expect(claude).toHaveLength(4);
         expect(claude.some((line) => line.startsWith('Stop  →'))).toBe(false);
     });
 
@@ -739,8 +731,7 @@ describe('hooksList', () => {
 
         expect(mockedGetHookStatus).toHaveBeenCalledWith(
             expect.any(String),
-            'claude',
-            { disabled: ['Hook dispatch stop'] },
+            { tool: 'claude', from: 'version', builtinOverride: { disabled: ['Hook dispatch stop'] } },
         );
     });
 
@@ -774,7 +765,7 @@ describe('hooksList', () => {
         const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
 
         // Claude is reconciled through its settings file: the whole set.
-        expect(builtinBlock(builtin, 'claude')).toHaveLength(6);
+        expect(builtinBlock(builtin, 'claude')).toHaveLength(5);
         // Hermes installs a single on_session_start script running the raw
         // dispatch command (hermes-hooks.ts).
         expect(builtinBlock(builtin, 'hermes')).toEqual([
@@ -863,7 +854,7 @@ describe('hooksRemove', () => {
         );
     });
 
-    it('self single-repo mode removes once, without a redundant legacy sweep (#370)', async () => {
+    it('self mode removes once, without a redundant legacy sweep (#370)', async () => {
         const restoreHome = mockHome('/home/testuser');
         mockedAutoDetectInit.mockResolvedValue({
             localConfig: {

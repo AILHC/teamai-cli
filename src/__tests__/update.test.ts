@@ -78,6 +78,22 @@ vi.mock('../builtin-hooks.js', () => ({
   resolveTeamaiEntryScript: vi.fn(),
 }));
 
+const {
+  mockSelectOtherInstallation,
+  mockReadInstalledVersion,
+  mockSetInstallationUpdate,
+} = vi.hoisted(() => ({
+  mockSelectOtherInstallation: vi.fn(),
+  mockReadInstalledVersion: vi.fn(),
+  mockSetInstallationUpdate: vi.fn(),
+}));
+vi.mock('../installations.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../installations.js')>()),
+  selectOtherInstallation: mockSelectOtherInstallation,
+  readInstalledVersion: mockReadInstalledVersion,
+  setInstallationUpdate: mockSetInstallationUpdate,
+}));
+
 let readlineAnswer = 'n';
 vi.mock('../utils/prompt.js', () => ({
   // Mirror the real predicate's TTY leg so tests that force `isTTY` keep
@@ -117,6 +133,8 @@ import {
   resolveNpmCommand,
   prefixFromEntryPath,
   isVoltaPackageImage,
+  restoreInterruptedInstall,
+  restoreInterruptedBins,
 } from '../update.js';
 import { resolveTeamaiEntryScript } from '../builtin-hooks.js';
 import type { LocalConfig } from '../types.js';
@@ -180,7 +198,14 @@ const expectNoInstall = () => expect(mockedExecSync).not.toHaveBeenCalledWith(
 let globalPrefix: string;
 beforeAll(() => {
   globalPrefix = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-update-prefix-'));
-  fs.mkdirSync(path.join(globalPrefix, 'lib', 'node_modules', getCurrentPackageName()), { recursive: true });
+  const installDir = path.join(globalPrefix, 'lib', 'node_modules', getCurrentPackageName());
+  fs.mkdirSync(installDir, { recursive: true });
+  // A real npm install always carries its manifest and entry point; an empty
+  // directory is what a killed install leaves behind, and that is treated as
+  // missing.
+  fs.writeFileSync(path.join(installDir, 'package.json'), JSON.stringify({ name: getCurrentPackageName(), version: '0.22.0' }));
+  fs.mkdirSync(path.join(installDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(installDir, 'dist', 'index.js'), '');
 });
 afterAll(() => {
   fs.rmSync(globalPrefix, { recursive: true, force: true });
@@ -207,6 +232,8 @@ beforeEach(() => {
   mockedFse.link.mockResolvedValue(undefined);
   mockedFse.remove.mockResolvedValue(undefined);
   mockedFse.rename.mockResolvedValue(undefined);
+  mockSelectOtherInstallation.mockReturnValue(null);
+  mockReadInstalledVersion.mockReturnValue(null);
 });
 
 // ─── Unit tests: compareVersions ────────────────────────
@@ -277,6 +304,19 @@ describe('isCacheValid', () => {
 // ─── Test #1: Cache hit within 24h, skip npm view ───────
 
 describe('checkForUpdate', () => {
+  it('rechecks a legacy negative cache whose registry version is unknown', async () => {
+    mockedLoadState.mockResolvedValue({ ...defaultState, lastUpdateCheck: new Date().toISOString(), availableUpdate: null });
+    mockedExecSync.mockResolvedValue({ stdout: '99.0.0\n', stderr: '' });
+    expect(await checkForUpdate()).toMatchObject({ available: true, latest: '99.0.0', source: 'registry' });
+    expect(mockedExecSync).toHaveBeenCalledOnce();
+  });
+
+  it('stores the registry version even when this installation is already current', async () => {
+    mockedExecSync.mockResolvedValue({ stdout: `${getCurrentVersion()}\n`, stderr: '' });
+    await checkForUpdate();
+    expect(mockedSaveState).toHaveBeenCalledWith(expect.objectContaining({ availableUpdate: getCurrentVersion() }));
+  });
+
   it('should skip npm view when cache is valid', async () => {
     const recentCheck = new Date(Date.now() - 1000).toISOString();
     mockedLoadState.mockResolvedValue({
@@ -292,12 +332,12 @@ describe('checkForUpdate', () => {
     expect(mockedExecSync).not.toHaveBeenCalled();
   });
 
-  it('should skip npm view when cache is valid and no update was available', async () => {
+  it('should reuse the cached registry version when this copy is current', async () => {
     const recentCheck = new Date(Date.now() - 1000).toISOString();
     mockedLoadState.mockResolvedValue({
       ...defaultState,
       lastUpdateCheck: recentCheck,
-      availableUpdate: null, // no update last time — the common case
+      availableUpdate: getCurrentVersion(), // The registry version, even when this copy is current.
     });
 
     const result = await checkForUpdate();
@@ -388,11 +428,11 @@ describe('checkForUpdate', () => {
 // ─── Test #7: Policy=auto, npm install executes ─────────
 
 describe('doUpdate', () => {
-  it('keeps the negative cache for automatic updates', async () => {
+  it('reuses the registry version cache for automatic updates', async () => {
     mockedLoadState.mockResolvedValue({
       ...defaultState,
       lastUpdateCheck: new Date().toISOString(),
-      availableUpdate: null,
+      availableUpdate: getCurrentVersion(),
     });
 
     await doUpdate(null);
@@ -418,11 +458,17 @@ describe('doUpdate', () => {
     }
     expect(mockedExecSync).toHaveBeenCalledWith(
       expect.any(String),
-      expect.arrayContaining(['install', '-g']),
+      expect.arrayContaining(['install', '-g', `${getCurrentPackageName()}@99.0.0`]),
       expect.any(Object),
     );
     expect(mockedLog.success).toHaveBeenCalledWith(
       expect.stringContaining('Updated teamai to v99.0.0'),
+    );
+    expect(mockSetInstallationUpdate).toHaveBeenCalledWith(
+      expect.any(String),
+      'updated',
+      expect.stringContaining('v99.0.0'),
+      '99.0.0',
     );
   });
 
@@ -657,19 +703,77 @@ describe('doUpdate', () => {
   // ─── Test #14: npm install timeout ────────────────────
 
   it('should warn about timeout on npm install timeout', async () => {
+    // The shape `execFile` actually rejects with when its own timeout fires:
+    // the child is killed with a signal, `code` is null, and the message is
+    // the bare command line. A test that throws `new Error("ETIMEDOUT")`
+    // passes against a classifier that never matches a real timeout (#1685).
+    const timeoutError = Object.assign(new Error('Command failed: npm install -g teamai-cli\n'), {
+      killed: true,
+      signal: 'SIGTERM',
+      code: null,
+    });
     mockedExecSync
       .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' })
       .mockImplementationOnce(() => {
-        throw new Error('ETIMEDOUT');
+        throw timeoutError;
       });
 
     await doUpdate(null);
 
     expect(mockedLog.warn).toHaveBeenCalledWith(
-      expect.stringContaining('timed out'),
+      expect.stringContaining('interrupted'),
     );
     expect(mockedLog.persist).toHaveBeenCalledWith(
-      expect.stringContaining('timed out'),
+      expect.stringContaining('interrupted'),
+    );
+  });
+
+  it('should not report a verbose install as a failed one', async () => {
+    // A verbose npm install can out-write the output cap before it finishes.
+    // That is a long install, not a broken one, so it must not read as a
+    // generic "Update failed" with the command line as its message (#1685).
+    mockedExecSync
+      .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' })
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('stdout maxBuffer length exceeded'), {
+          code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+        });
+      });
+
+    await doUpdate(null);
+
+    expect(mockedLog.warn).toHaveBeenCalledWith(
+      expect.stringContaining('interrupted'),
+    );
+    expect(mockedLog.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('Update failed'),
+    );
+  });
+
+  it('should treat npm giving up on the registry as an interrupted install', async () => {
+    // npm's own network timeout: it exits 1 and prints `npm error code
+    // ETIMEDOUT`, which Node appends to the message while the error code
+    // stays 1. Nothing about that error says "timeout" except the text, so
+    // the classifier has to read the message for this shape (#1685).
+    const npmTimeout = Object.assign(
+      new Error(
+        'Command failed: npm install -g teamai-cli\nnpm error code ETIMEDOUT\nnpm error network request to https://registry.npmjs.org/teamai-cli timed out',
+      ),
+      { killed: false, code: 1 },
+    );
+    mockedExecSync
+      .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' })
+      .mockImplementationOnce(() => {
+        throw npmTimeout;
+      });
+
+    await doUpdate(null);
+
+    expect(mockedLog.warn).toHaveBeenCalledWith(
+      expect.stringContaining('interrupted'),
+    );
+    expect(mockedLog.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('Update failed'),
     );
   });
 
@@ -821,6 +925,25 @@ describe('update', () => {
     },
   );
 
+  it('exits 0 for a manual update when the registry is unreachable and the last check found nothing newer', async () => {
+    mockedLoadState.mockResolvedValue({
+      ...defaultState,
+      lastUpdateCheck: new Date().toISOString(),
+      availableUpdate: getCurrentVersion(),
+    });
+    mockedExecSync.mockRejectedValue(new Error('E500'));
+    const before = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await update({});
+
+      expect(mockedLog.warn).toHaveBeenCalledWith(expect.stringContaining('the last check found no newer version'));
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      process.exitCode = before;
+    }
+  });
+
   it.each([{ check: true }, {}])(
     'says the update status is unknown without a recent check (%j)', async (options) => {
       mockedExecSync.mockRejectedValue(new Error('E500'));
@@ -967,7 +1090,7 @@ describe('hook refresh after update', () => {
     );
   });
 
-  it('should silently skip hook refresh when spawn fails', async () => {
+  it('reports a hook refresh failure after the package was updated', async () => {
     mockedExecSync
       .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' }) // npm view
       .mockResolvedValueOnce({ stdout: '', stderr: '' })          // npm install
@@ -975,13 +1098,24 @@ describe('hook refresh after update', () => {
         throw new Error('command not found');
       });
 
-    await doUpdate(null);
+    await expect(doUpdate(null)).resolves.toBe('failed');
 
     expect(mockedLog.success).toHaveBeenCalledWith(
       expect.stringContaining('Updated teamai to v99.0.0'),
     );
     expect(mockedLog.error).toHaveBeenCalledWith(
       expect.stringContaining('Hook refresh after update skipped'),
+    );
+    expect(mockSetInstallationUpdate).toHaveBeenCalledWith(
+      expect.any(String),
+      'failed',
+      expect.stringContaining('Hook refresh after update skipped'),
+    );
+    expect(mockSetInstallationUpdate).not.toHaveBeenCalledWith(
+      expect.any(String),
+      'updated',
+      expect.anything(),
+      expect.anything(),
     );
   });
 });
@@ -1260,7 +1394,7 @@ describe('self-update install-target safety', () => {
     fileURLToPathMock.mockReturnValue(FLAT_ENTRY);
     mockedExecSync.mockResolvedValue({ stdout: '99.0.0\n', stderr: '' });
 
-    await doUpdate(null);
+    await expect(doUpdate(null)).resolves.toBe('skipped');
 
     // A non-global npm install reconciles <prefix> as a project and prunes
     // undeclared siblings (including a co-located npm); -g lands in
@@ -1274,6 +1408,19 @@ describe('self-update install-target safety', () => {
       expect.arrayContaining(['install']),
       expect.anything(),
     );
+  });
+
+  it('records an unsupported automatic update as skipped without repeating a warning', async () => {
+    restorePlatform = stubPlatform('linux');
+    fileURLToPathMock.mockReturnValue(FLAT_ENTRY);
+    mockedExecSync.mockResolvedValue({ stdout: '99.0.0\n', stderr: '' });
+
+    await expect(doUpdate(null, { automatic: true })).resolves.toBe('skipped');
+
+    expect(mockedLog.warn).not.toHaveBeenCalled();
+    expect(mockedLog.persist).not.toHaveBeenCalled();
+    expect(mockedLog.debug).toHaveBeenCalledWith(expect.stringContaining('Self-update is not supported'));
+    expectNoInstall();
   });
 
   it('refuses to run npm against a Volta package image', async () => {
@@ -1334,7 +1481,7 @@ describe('self-update install-target safety', () => {
     }
   });
 
-  it('warns when the post-update verification finds the running install stale', async () => {
+  it('reports failure when the post-update verification finds the running install stale', async () => {
     restorePlatform = stubPlatform('win32');
     fileURLToPathMock.mockReturnValue(FLAT_ENTRY);
     mockedEntry.mockReturnValue(FLAT_ENTRY);
@@ -1344,9 +1491,10 @@ describe('self-update install-target safety', () => {
     }) as unknown as typeof fs.readFileSync);
     mockedExecSync.mockResolvedValue({ stdout: '99.0.0\n', stderr: '' });
 
-    await doUpdate(null);
+    await expect(doUpdate(null)).resolves.toBe('failed');
 
-    expect(mockedExecSync).toHaveBeenCalledTimes(3); // view + install + hook refresh
+    expect(mockedExecSync).toHaveBeenCalledTimes(2); // view + install; do not refresh with the stale CLI
+    expect(mockedLog.success).not.toHaveBeenCalled();
     expect(mockedExecSync).toHaveBeenCalledWith(
       expect.any(String),
       expect.arrayContaining(['install', '-g', expect.stringContaining('--prefix=')]),
@@ -1370,3 +1518,353 @@ describe('self-update install-target safety', () => {
     expect(mockedLog.warn).not.toHaveBeenCalledWith(expect.stringContaining('still v'));
   });
 });
+
+// ─── Interrupted install (npm moves the package aside first) ─
+
+describe('restoreInterruptedInstall', () => {
+  let nodeModules: string;
+  let staging: string;
+
+  beforeEach(() => {
+    nodeModules = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-restore-'));
+    staging = path.join(nodeModules, `.${getCurrentPackageName()}-LOnt5kfB`);
+  });
+  afterEach(() => {
+    fs.rmSync(nodeModules, { recursive: true, force: true });
+  });
+
+  it('moves the copy npm set aside back into place', () => {
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(staging, 'package.json'), '{"version":"0.21.0"}');
+
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    expect(restoreInterruptedInstall(pkgDir)).toBe(staging);
+    expect(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).toContain('0.21.0');
+  });
+
+  it('restores the newest leftover when several were left behind', () => {
+    const older = path.join(nodeModules, `.${getCurrentPackageName()}-AAA`);
+    const newer = path.join(nodeModules, `.${getCurrentPackageName()}-BBB`);
+
+    fs.mkdirSync(older, { recursive: true });
+    fs.mkdirSync(newer, { recursive: true });
+    fs.writeFileSync(path.join(older, 'package.json'), '{"version":"0.19.0"}');
+    fs.writeFileSync(path.join(newer, 'package.json'), '{"version":"0.21.0"}');
+    fs.utimesSync(older, new Date(1_000_000), new Date(1_000_000));
+
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    expect(restoreInterruptedInstall(pkgDir)).toBe(newer);
+    expect(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).toContain('0.21.0');
+    // The older copy is left alone rather than deleted.
+    expect(fs.existsSync(older)).toBe(true);
+  });
+
+  it('leaves an install that is already in place alone', () => {
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    fs.mkdirSync(path.join(pkgDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"version":"0.22.0"}');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index.js'), '');
+    fs.mkdirSync(staging, { recursive: true });
+
+    expect(restoreInterruptedInstall(pkgDir)).toBeNull();
+    expect(fs.existsSync(staging)).toBe(true);
+  });
+
+  it('restores over a package that has a manifest but no entry point', () => {
+    // npm writes package.json early; a kill right after it leaves a package
+    // that looks installed and cannot run.
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"version":"0.22.0"}');
+    fs.mkdirSync(staging, { recursive: true });
+    fs.mkdirSync(path.join(staging, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(staging, 'dist', 'index.js'), 'old');
+
+    expect(restoreInterruptedInstall(pkgDir)).toBe(staging);
+    expect(fs.readFileSync(path.join(pkgDir, 'dist', 'index.js'), 'utf-8')).toBe('old');
+  });
+
+  it('restores over the empty directory npm creates before it fetches the tarball', () => {
+    // A hard kill leaves `teamai-cli/` behind with nothing in it.
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(staging, 'package.json'), '{"version":"0.21.0"}');
+
+    expect(restoreInterruptedInstall(pkgDir)).toBe(staging);
+    expect(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).toContain('0.21.0');
+    // The empty directory is moved aside, not deleted.
+    const setAside = fs.readdirSync(nodeModules).filter((entry) => entry.includes('incomplete-'));
+    expect(setAside).toHaveLength(1);
+  });
+
+  it('does nothing when npm left nothing behind', () => {
+    const pkgDir = path.join(nodeModules, getCurrentPackageName());
+
+    expect(restoreInterruptedInstall(pkgDir)).toBeNull();
+    expect(fs.existsSync(pkgDir)).toBe(false);
+  });
+
+  it('does nothing when node_modules itself is gone', () => {
+    expect(restoreInterruptedInstall(path.join(nodeModules, 'nope', getCurrentPackageName()))).toBeNull();
+  });
+});
+
+describe('restoreInterruptedBins', () => {
+  let prefix: string;
+  let pkgDir: string;
+  let binDir: string;
+
+  beforeEach(() => {
+    // The POSIX global layout: <prefix>/lib/node_modules/<pkg>, shims in
+    // <prefix>/bin. The prefix is passed in, not walked back from pkgDir.
+    prefix = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-bins-'));
+    pkgDir = path.join(prefix, 'lib', 'node_modules', getCurrentPackageName());
+    binDir = path.join(prefix, 'bin');
+
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({ name: getCurrentPackageName(), bin: { teamai: 'dist/index.js' } }),
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(prefix, { recursive: true, force: true });
+  });
+
+  it('puts back the command npm moved aside, in <prefix>/bin', () => {
+    fs.writeFileSync(path.join(binDir, '.teamai-HHJBGUJu'), 'shim');
+
+    expect(restoreInterruptedBins(pkgDir, prefix)).toContain('teamai');
+    expect(fs.readFileSync(path.join(binDir, 'teamai'), 'utf-8')).toBe('shim');
+  });
+
+  it('keeps the newest of several moved-aside commands', () => {
+    const older = path.join(binDir, '.teamai-AAAA');
+    const newer = path.join(binDir, '.teamai-BBBB');
+
+    fs.writeFileSync(older, 'old');
+    fs.writeFileSync(newer, 'new');
+    fs.utimesSync(older, new Date(1_000_000), new Date(1_000_000));
+
+    expect(restoreInterruptedBins(pkgDir, prefix)).toContain('teamai');
+    expect(fs.readFileSync(path.join(binDir, 'teamai'), 'utf-8')).toBe('new');
+  });
+
+  it('does not overwrite a command that is already in place', () => {
+    fs.writeFileSync(path.join(binDir, 'teamai'), 'working');
+    fs.writeFileSync(path.join(binDir, '.teamai-HHJBGUJu'), 'stale');
+
+    expect(restoreInterruptedBins(pkgDir, prefix)).not.toContain('teamai');
+    expect(fs.readFileSync(path.join(binDir, 'teamai'), 'utf-8')).toBe('working');
+  });
+
+  it('finds the shims npm writes straight into the prefix on Windows', () => {
+    fs.writeFileSync(path.join(prefix, '.teamai.cmd-HHJBGUJu'), '@node');
+
+    expect(restoreInterruptedBins(pkgDir, prefix)).toContain('teamai.cmd');
+    expect(fs.readFileSync(path.join(prefix, 'teamai.cmd'), 'utf-8')).toBe('@node');
+  });
+
+  it('leaves the moved-aside package directory alone', () => {
+    fs.mkdirSync(path.join(prefix, 'lib', 'node_modules', '.teamai-cli-38m3aZH1'));
+
+    expect(restoreInterruptedBins(pkgDir, prefix)).toEqual([]);
+  });
+});
+
+describe('registered copies (#1753)', () => {
+  const current = getCurrentVersion();
+  const record = {
+    id: 'other-copy',
+    entry: '/other/lib/node_modules/teamai-cli/dist/installations.js',
+    version: '0.21.0',
+    method: 'npm-global' as const,
+    prefix: '/other',
+    autoUpdateSupported: true,
+    lastSeenAt: '2026-11-09T09:00:00.000Z',
+    lastUpdateAt: null,
+    lastUpdateOutcome: null,
+    lastUpdateMessage: null,
+  };
+
+  beforeEach(() => {
+    mockedLoadState.mockResolvedValue({
+      ...defaultState,
+      lastUpdateCheck: new Date().toISOString(),
+      availableUpdate: current,
+    });
+    mockSelectOtherInstallation.mockReturnValue(record);
+  });
+
+  it('leaves another registered copy alone without the member opt-in', async () => {
+    mockedLoadLocalConfig.mockResolvedValue({
+      repo: { localPath: '/tmp/repo', remote: 'https://git.woa.com/team/repo.git' },
+      username: 'testuser',
+      updatePolicy: 'auto',
+    });
+
+    await doUpdate(null);
+
+    expectNoInstall();
+    expect(mockSetInstallationUpdate).not.toHaveBeenCalled();
+  });
+
+  it('updates one registered copy under its own prefix when opted in', async () => {
+    mockedLoadLocalConfig.mockResolvedValue({
+      repo: { localPath: '/tmp/repo', remote: 'https://git.woa.com/team/repo.git' },
+      username: 'testuser',
+      updatePolicy: 'auto',
+      updateOtherInstallations: true,
+    });
+    mockReadInstalledVersion
+      .mockReturnValueOnce('0.21.0')
+      .mockReturnValueOnce(current);
+    mockedExecSync.mockResolvedValue({ stdout: '', stderr: '' });
+
+    await doUpdate(null);
+
+    expect(mockedExecSync).toHaveBeenCalledTimes(1);
+    expect(mockedExecSync).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.arrayContaining(['install', '-g', `${getCurrentPackageName()}@${current}`, '--prefix=/other']),
+      expect.objectContaining({ windowsHide: true }),
+    );
+    expect(mockSetInstallationUpdate).toHaveBeenCalledWith(
+      'other-copy',
+      'updated',
+      expect.stringContaining(`v${current}`),
+      current,
+    );
+  });
+
+  it('reports a copy that stayed on its old version as failed', async () => {
+    mockedLoadLocalConfig.mockResolvedValue({
+      repo: { localPath: '/tmp/repo', remote: 'https://git.woa.com/team/repo.git' },
+      username: 'testuser',
+      updatePolicy: 'auto',
+      updateOtherInstallations: true,
+    });
+    mockReadInstalledVersion
+      .mockReturnValueOnce('0.21.0')
+      .mockReturnValueOnce('0.21.0');
+    mockedExecSync.mockResolvedValue({ stdout: '', stderr: '' });
+
+    await expect(doUpdate(null)).resolves.toBe('failed');
+    expect(mockSetInstallationUpdate).toHaveBeenCalledWith(
+      'other-copy',
+      'failed',
+      expect.stringContaining(`expected v${current}`),
+      '0.21.0',
+    );
+  });
+
+  it('leaves the other copy for the next Stop when the running copy installs', async () => {
+    mockedLoadState.mockResolvedValue({ ...defaultState });
+    mockedLoadLocalConfig.mockResolvedValue({
+      repo: { localPath: '/tmp/repo', remote: 'https://git.woa.com/team/repo.git' },
+      username: 'testuser',
+      updatePolicy: 'auto',
+      updateOtherInstallations: true,
+    });
+    mockedExecSync
+      .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' }) // npm view
+      .mockResolvedValueOnce({ stdout: '', stderr: '' })          // npm install (running copy)
+      .mockResolvedValueOnce({ stdout: '', stderr: '' });         // hooks inject
+
+    await expect(doUpdate(null)).resolves.toBe('ok');
+
+    expect(mockedExecSync).toHaveBeenCalledTimes(3);
+    expect(mockedExecSync).not.toHaveBeenCalledWith(
+      expect.any(String),
+      expect.arrayContaining(['--prefix=/other']),
+      expect.anything(),
+    );
+    expect(mockSetInstallationUpdate).not.toHaveBeenCalledWith(
+      'other-copy',
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+});
+
+describe('install that dies after moving the package aside', () => {
+  let prefix: string;
+  let pkgDir: string;
+  let staging: string;
+
+  beforeEach(() => {
+    // A real npm-managed global layout, so doUpdate finds an install target.
+    prefix = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-interrupted-'));
+    pkgDir = path.join(prefix, 'lib', 'node_modules', getCurrentPackageName());
+    staging = path.join(path.dirname(pkgDir), `.${path.basename(pkgDir)}-LOnt5kfB`);
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"version":"0.21.0"}');
+    fs.mkdirSync(path.join(pkgDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index.js'), '');
+    fileURLToPathMock.mockReturnValue(path.join(pkgDir, 'dist', 'update.js'));
+  });
+  afterEach(() => {
+    fs.rmSync(prefix, { recursive: true, force: true });
+    fileURLToPathMock.mockImplementation((p: string | URL) => actualFileURLToPath.fn!(p));
+  });
+
+  it('puts the previous install back when npm is killed mid-rename', async () => {
+    mockedExecSync
+      .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' })
+      .mockImplementationOnce(() => {
+        // What npm does before unpacking: the old copy leaves its place, and
+        // the timeout lands before the new one is written.
+        fs.renameSync(pkgDir, staging);
+        throw new Error('ETIMEDOUT');
+      });
+
+    await expect(doUpdate(null)).resolves.toBe('failed');
+
+    expect(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).toContain('0.21.0');
+    expect(fs.existsSync(staging)).toBe(false);
+    expect(mockedLog.persist).toHaveBeenCalledWith(
+      expect.stringContaining(`Put the previous install back from ${path.basename(staging)}`),
+    );
+  });
+
+  it('names the reinstall command when there is nothing left to restore', async () => {
+    mockedExecSync
+      .mockResolvedValueOnce({ stdout: '99.0.0\n', stderr: '' })
+      .mockImplementationOnce(() => {
+        fs.rmSync(pkgDir, { recursive: true, force: true });
+        throw new Error('npm ERR! code ENOTEMPTY');
+      });
+
+    await expect(doUpdate(null)).resolves.toBe('failed');
+
+    expect(mockedLog.persist).toHaveBeenCalledWith(
+      expect.stringContaining(`reinstall with "npm install -g ${getCurrentPackageName()}"`),
+    );
+  });
+
+  it('warns when npm exits 0 with the package still moved aside', async () => {
+    mockedExecSync.mockImplementation((_cmd: string, args: string[]) => {
+      if (args.includes('view')) return Promise.resolve({ stdout: '99.0.0\n', stderr: '' });
+      if (args.includes('install')) fs.renameSync(pkgDir, staging);
+
+      return Promise.resolve({ stdout: '', stderr: '' });
+    });
+
+    await doUpdate(null);
+
+    expect(mockedLog.warn).toHaveBeenCalledWith(
+      expect.stringContaining('npm reported success'),
+    );
+    expect(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).toContain('0.21.0');
+  });
+});
+

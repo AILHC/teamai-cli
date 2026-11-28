@@ -3,15 +3,18 @@ import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { holdsMarker, unreadMarker } from '../folder-markers.js';
 import { getBusinessRoot, getDataHome, getKnowledgeDir, isSelfMode, managedMcpWorkspaceId, type LocalConfig } from '../types.js';
 import { readFileSafe, remove, writeJsonAtomic } from '../utils/fs.js';
 import { log } from '../utils/logger.js';
+import { isToolId } from '../tools.js';
 import { isSafeNamespaceSegment, NAMESPACE_RULE } from '../manifest-schema.js';
 import { resolveNamespacedItems, type NamespaceCandidate } from '../namespace-resolver.js';
 import { isNamespaceDir, resolveResourceNamespaces, type NamespaceDeclarations } from '../resource-namespaces.js';
 import { remotelyReachableRevision, revisionHoldsSources, withoutStaleTeamRevision, type ReachableRevision } from '../utils/team-revision.js';
 import { formatScorerDiagnostic, parseScorer, type ScorerDefinition, type ScorerDiagnostic } from './definition.js';
 import type { PinnedScorer } from './pin.js';
+import { DefaultScorers, type DefaultScorerName } from '../default-scorers.js';
 
 export type SyncScorerOptions = { scopeLabel?: string } & (
   | { dryRun?: boolean; everyNamespace?: undefined }
@@ -65,6 +68,32 @@ function cachePath(config: LocalConfig, name: string): string {
   return path.join(cacheDir(config), `${name}.json`);
 }
 
+/** Where pull keeps a team file that replaces teamai's default scorer `name`, apart from the scorers steps may list. */
+function overridePath(config: LocalConfig, name: DefaultScorerName): string {
+  return path.join(path.dirname(cacheDir(config)), 'defaults', `${name}.json`);
+}
+
+/**
+ * The rubric default scorer `name` fills in here, with the file it reads as: the team's file of that name when the
+ * last pull let it replace the default, else the one teamai ships.
+ */
+export async function defaultScorerRubric(config: LocalConfig, name: DefaultScorerName): Promise<{ file: string; content: string; overridden: boolean }> {
+  const raw = await readFileSafe(overridePath(config, name));
+  let entry: CacheEntry | undefined;
+
+  try {
+    const parsed = raw === null ? undefined : CacheEntrySchema.safeParse(JSON.parse(raw));
+    entry = parsed?.success ? parsed.data : undefined;
+  } catch {
+    entry = undefined;
+  }
+
+  // Checked again, so a file an older teamai let through runs only while this one would too.
+  if (entry && DefaultScorers.problems(name, entry.relativePath, entry.content).length === 0) return { file: entry.relativePath, content: entry.content, overridden: true };
+
+  return { file: `scorers/${name}.md`, content: DefaultScorers.shipped(name), overridden: false };
+}
+
 async function readCache(config: LocalConfig, name: string): Promise<CacheEntry | null> {
   const raw = await readFileSafe(cachePath(config, name));
 
@@ -89,6 +118,15 @@ export async function loadCachedScorer(config: LocalConfig, name: string): Promi
   const { content: _content, ...rest } = entry;
 
   return { ...rest, definition: parsed.definition };
+}
+
+/** Whether one of the scorers `names`, as cached here, runs a check on what a pass delivered. */
+export async function anyScorerChecks(config: LocalConfig, names: readonly string[]): Promise<boolean> {
+  for (const name of names) {
+    if ((await loadCachedScorer(config, name))?.definition.check) return true;
+  }
+
+  return false;
 }
 
 /** The names of the scorers with a valid cached version, sorted. */
@@ -143,6 +181,9 @@ async function scorerCandidates(dir: string): Promise<{ candidates: NamespaceCan
   const walk = async (at: string, namespace: string | null): Promise<void> => {
     for (const entry of await scorerEntries(at)) {
       if (entry.name === 'README.md' || (entry.isFile() && entry.name === SCORING_FILE)) continue;
+
+      // A scorer folder this release cannot read is left out whole (#1791).
+      if (entry.isDirectory() && await holdsMarker(path.join(at, entry.name), unreadMarker('scorers'))) continue;
       const source = `scorers/${namespace === null ? '' : `${namespace}/`}${entry.name}`;
 
       if (entry.isFile() && entry.name.endsWith('.md')) {
@@ -245,12 +286,26 @@ export async function syncScorerDefinitions(config: LocalConfig, options: SyncSc
   // Asked on the first valid file: a team without scorers starts no git here.
   let reachable: Promise<ReachableRevision | undefined> | undefined;
   let wrote = 0;
+  const overrides = new Set<DefaultScorerName>();
 
   for (const { relativePath, full } of files) {
     const content = await readFileSafe(full);
 
     if (content === null) {
       result.invalid.push({ file: relativePath, message: 'could not be read' });
+      continue;
+    }
+
+    const stem = path.posix.basename(relativePath, '.md');
+
+    if (DefaultScorers.isName(stem)) {
+      const refused = DefaultScorers.problems(stem, relativePath, content);
+      result.invalid.push(...refused);
+
+      if (refused.length > 0) continue;
+      overrides.add(stem);
+
+      if (!options.dryRun) await writeJsonAtomic(overridePath(config, stem), { relativePath, sourceHash: scorerSourceHash(content), content, validatedAt: new Date().toISOString() } satisfies CacheEntry);
       continue;
     }
 
@@ -261,7 +316,11 @@ export async function syncScorerDefinitions(config: LocalConfig, options: SyncSc
       continue;
     }
 
-    const { name } = parsed.definition;
+    const { name, tool } = parsed.definition;
+
+    if (tool !== undefined && !isToolId(tool)) {
+      log.warn(`[scorers] ${formatScorerDiagnostic({ file: relativePath, message: `tool "${tool}" is no tool this teamai knows. A driver that offers a judge tool of that name judges with it; any other judges with a tool it offers.` })}`);
+    }
 
     if (parsed.definition.isolation === 'verified') result.verified.push(relativePath);
     const sourceHash = scorerSourceHash(content);
@@ -285,7 +344,12 @@ export async function syncScorerDefinitions(config: LocalConfig, options: SyncSc
     wrote += 1;
   }
 
-  if (!options.dryRun) await dropUnsettled(config, new Set(result.cached));
+  if (!options.dryRun) {
+    await dropUnsettled(config, new Set(result.cached));
+
+    for (const name of DefaultScorers.NAMES) if (!overrides.has(name)) await remove(overridePath(config, name));
+  }
+
   result.invalid.sort((left, right) => (left.file < right.file ? -1 : left.file > right.file ? 1 : 0));
   result.verified.sort();
 
