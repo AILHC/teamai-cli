@@ -130,6 +130,18 @@ describe('用户工具根目录迁移', () => {
     expect(await readFile(path.join(external, leaf, 'skills/fixture/SKILL.md'), 'utf8')).toBe(await readFile(path.join(item.sourcePath, 'SKILL.md'), 'utf8'));
   });
 
+  it('已知 PI_CONFIG_DIR 名称含 profiles 时不误判为历史命名 profile', async () => {
+    local.enabledAgents = ['omp'];
+    vi.stubEnv('PI_CONFIG_DIR', '.config/profiles/omp-alt');
+    vi.stubEnv('OMP_PROFILE', 'default');
+    const root = path.join(home, '.config/profiles/omp-alt');
+    await mkdir(path.dirname(root), { recursive: true });
+    await symlink(external, root, linkType);
+    await mkdir(path.join(external, 'agent'));
+    await new SkillsHandler().pullItem(item, team, local);
+    expect(await readFile(path.join(external, 'agent/skills/fixture/SKILL.md'), 'utf8')).toBe(await readFile(path.join(item.sourcePath, 'SKILL.md'), 'utf8'));
+  });
+
   it('断开的迁移根交回原链接检查，不让 guard 解析中断其他宿主处理', async () => {
     const root = path.join(home, '.claude');
     await symlink(path.join(base, 'offline-drive'), root, linkType);

@@ -179,7 +179,13 @@ export function ompProfile(env: Readonly<Record<string, string | undefined>>): O
 
 /** OMP's config root, optionally recovered from the agent directory the tool-homes record selected. */
 export function ompConfigRoot(host: Host, agentHome?: string): string {
-  if (agentHome === undefined) return host.path.join(host.home, host.env.PI_CONFIG_DIR || '.omp');
+  const root = host.path.join(host.home, host.env.PI_CONFIG_DIR || '.omp');
+
+  if (agentHome === undefined) return root;
+  const profile = ompProfile(host.env).name;
+  const nativeAgent = profile && profile !== 'default' ? host.path.join(root, 'profiles', profile, 'agent') : host.path.join(root, 'agent');
+
+  if (host.path.relative(nativeAgent, agentHome) === '') return root;
   const profiles = host.path.dirname(host.path.dirname(agentHome));
 
   return host.path.basename(profiles) === 'profiles' ? host.path.dirname(profiles) : host.path.dirname(agentHome);
